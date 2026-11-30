@@ -6,7 +6,8 @@ every job): the table had one index (`created`). The short-id lookup behind ever
 default case-insensitive LIKE), the dashboard's status counts every 4 s, the Media
 Jobs owner list and the per-alias history (ETA median, node-time profile) were all
 full table scans of rows that carry whole workflows in `meta_json` — ~30 ms each at
-20 000 rows (measured 2026-11-18), some of them on the event loop.
+20 000 rows (measured 2026-11-18), some of them on the event loop. The persistent
+`run_profile` lookup (`node_time_records`) must likewise use `run_profile_ab`.
 Pinned with EXPLAIN QUERY PLAN: none of them may scan the table.
 
 Run: venv/bin/python -m unittest tests.test_jobs_indexes -v
@@ -40,6 +41,7 @@ class JobQueriesUseIndexes(unittest.TestCase):
                        '{"node_times": {"v": 1, "nodes": []}}'))
         c.commit()
         c.close()
+        jobs.init(self.db, os.path.join(self._tmp.name, "blobs"))
         self.plans = []
         real = jobs._conn
         test = self
@@ -66,7 +68,7 @@ class JobQueriesUseIndexes(unittest.TestCase):
     def _no_scan(self):
         self.assertTrue(self.plans)
         for p in self.plans:        # a SEARCH, or a scan of a narrow covering index —
-            self.assertRegex(p, r"SEARCH jobs|USING COVERING INDEX", p)   # never the rows
+            self.assertRegex(p, r"SEARCH (jobs|run_profile)|USING COVERING INDEX", p)   # never the rows
 
     def test_prefix_lookup(self):
         ids = jobs.prefix_ids("0000002a", None)

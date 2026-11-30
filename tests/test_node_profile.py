@@ -458,6 +458,72 @@ class HwSamples(unittest.TestCase):
         plain = nodeprofile.record(run, {}, 5.0)
         self.assertEqual(nodeprofile.build([with_hw]), nodeprofile.build([plain]))
 
+    def test_parse_torch_vram(self):
+        pt = nodeprofile.parse_torch_vram
+        self.assertEqual(pt({"devices": [{"torch_vram_total": 2 << 30},
+                                         {"torch_vram_total": 1 << 30}]}), 3 << 30)
+        self.assertEqual(pt({"devices": [{"torch_vram_total": 4 << 30},
+                                         {"torch_vram_total": -1},
+                                         {"torch_vram_total": "bad"},
+                                         {"torch_vram_total": True},
+                                         {}, "not-a-dict"]}), 4 << 30)
+        self.assertEqual(pt({"devices": [{"torch_vram_total": 0}]}), 0)
+        for bad in (None, {}, {"devices": []}, {"devices": "x"},
+                    {"devices": [{"vram_total": 100}]},
+                    {"devices": [{"torch_vram_total": -1}]},
+                    {"devices": [{"torch_vram_total": "100"}]},
+                    {"devices": [{"torch_vram_total": True}]},
+                    {"devices": [{"torch_vram_total": float("inf")}]},
+                    {"devices": [{"torch_vram_total": float("nan")}]}):
+            self.assertIsNone(pt(bad), bad)
+
+    def test_vram_proc_series(self):
+        """Process VRAM (`torch_vram_total`) follows the same `exec_at` and -1 guards,
+        counts even when it is the ONLY sample, writes `hw.vram_proc_max` (no curve) and
+        node `vram_proc`, and stays absent when unsampled."""
+        run = {"submit_at": 0.0}
+        nodeprofile.note_hw(run, 0.5, vram_proc=12 << 30)          # before exec_at → ignored
+        self.assertNotIn("hw", run)
+        nodeprofile.fold(run, "executing", {"node": "A"}, 1.0)
+        nodeprofile.note_hw(run, 1.2, vram_proc=-1)                # -1 → no value
+        self.assertNotIn("hw", run)
+        nodeprofile.note_hw(run, 1.5, vram_proc=6 << 30)           # proc-only sample counts
+        nodeprofile.note_hw(run, 2.0, vram_proc=10 << 30)
+        rec = nodeprofile.record(run, {}, 3.0)
+        self.assertEqual(rec["hw"], {"vram_proc_max": 10240})
+        self.assertNotIn("vram_proc", rec["hw"])
+        self.assertEqual(rec["nodes"][0]["vram_proc"], 10240)
+
+        # Without vram_proc: neither run hw nor node carries the key (incl. 4-elem acc).
+        plain = nodeprofile.record(self._run(), {}, 5.0)
+        self.assertNotIn("vram_proc_max", plain["hw"])
+        self.assertNotIn("vram_proc", plain["nodes"][0])
+        legacy = {"done": {"A": 1.0}, "order": ["A"], "exec_at": 0.0,
+                  "hw": {"nodes": {"A": [50.0, 1, 1 << 30, None]}, "gpu": [[0.5, 50.0]],
+                         "vram": [[0.5, float(1 << 30)]], "vram2": [],
+                         "gpu_sum": 50.0, "gpu_n": 1, "vram_total": 0.0, "vram2_total": 0.0}}
+        lrec = nodeprofile.record(legacy, {}, 1.0)
+        self.assertNotIn("vram_proc", lrec["nodes"][0])
+
+    def test_vram_summary(self):
+        vs = nodeprofile.vram_summary
+        self.assertIsNone(vs([]))
+        self.assertIsNone(vs([{}, {"hw": {}}, {"hw": {"gpu_avg": 50}}, "bad", None,
+                              {"hw": {"vram_proc_max": -1, "vram_max": True, "vram_total": "x"}}]))
+        # Mixed records with proc + dev + corrupt entries
+        recs = [
+            {"hw": {"vram_proc_max": 10000, "vram_max": 12000, "vram_total": 16384}},
+            {"hw": {"vram_proc_max": 14000, "vram_max": 16000, "vram_total": 24576}},
+            {"hw": {"vram_proc_max": "bad", "vram_max": -5, "vram_total": True}},
+        ]
+        self.assertEqual(vs(recs), {"runs": 2, "proc_avg": 12000, "proc_max": 14000,
+                                    "dev_avg": 14000, "dev_max": 16000, "total": 24576})
+        # Old records without vram_proc_max → proc_* is None, dev_* populated
+        old = [{"hw": {"vram_max": 8000, "vram_total": 12288}},
+               {"hw": {"vram_max": 9001}}]
+        self.assertEqual(vs(old), {"runs": 2, "proc_avg": None, "proc_max": None,
+                                   "dev_avg": 8500, "dev_max": 9001, "total": 12288})
+
 
 if __name__ == "__main__":
     unittest.main()

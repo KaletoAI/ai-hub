@@ -38,6 +38,7 @@ import cloudtask
 import hostapi
 import jobs
 import model_kinds
+import nodeprofile
 import power
 import scheduler
 import reasoning
@@ -212,6 +213,7 @@ _voice_dir_ok: Callable[[str], bool] = lambda d: True
 _apply_hosts: Callable[[], None] = lambda: None           # refresh main's hosts_meta cache
 # ComfyUI backend name → sorted installed LoRA filenames (discovery, verbatim).
 _backend_loras: Callable[[], dict] = lambda: {}
+_backend_vram_total: Callable[[str], Optional[int]] = lambda name: None
 # LoRA trigger words (main.lora_*; spec 2026-10-02): the LoRAs tab's view (memory only,
 # None = not available), the curate save (async (sha, words | None) → refusal, "" =
 # saved) and the two refreshes (async → banner text). Information only — nothing here
@@ -462,6 +464,9 @@ tr.grp td{background:var(--row);font-weight:600}
 .avail .node{color:var(--dim)}.avail .node code{background:#13202f}
 table.pins td:nth-child(2){width:62%}
 table.pins td:last-child{width:1%;white-space:nowrap;text-align:right}
+table.pins.vram td:nth-child(2){width:auto}
+table.pins.vram td,table.pins.vram th{white-space:nowrap}
+table.pins.vram td:first-child{width:100%}
 table.reqf tr[draggable]{cursor:grab}
 table.reqf tr.dragging{opacity:.45}
 table.reqf tr[draggable]:hover{background:#13202f}
@@ -7367,25 +7372,91 @@ def _same_kind(cands: list, backend_name: str) -> bool:
                for x in _gen_backends())
 
 
+def _vram_gb(mib: float) -> str:
+    return f"{mib / 1024.0:.1f} GB"
+
+
+def _backend_total_mib(name: str) -> Optional[float]:
+    bt = _backend_vram_total(name)
+    if isinstance(bt, (int, float)) and not isinstance(bt, bool) and bt > 0:
+        return bt / 1048576.0
+    return None
+
+
 def _backends_section(alias: str, cands: list) -> str:
     """Allowed backends for an alias — a flat list (no primary/fallback). A job takes
     the fastest free unpaid one of them; on error the job runner moves to the next.
     Add/remove only; adding copies the existing workflow + mapping onto that backend."""
+    vram = not (cands and adapters.cloud_kind(cands[0]))
+    by_backend = {}
+    if vram and jobs.is_active():
+        try:
+            by_backend = jobs.profile_records_by_backend(alias)
+        except Exception as e:
+            logger.warning(f"ui: profile_records_by_backend({alias!r}) failed: {e}")
     used = [c.get("backend") for c in cands]
     rows = ""
     for bn in used:
         rm = (_btn("✕", f"/ui/mapping/cand-del?alias={_q(alias)}&backend={_q(bn)}",
                    "danger", sm=True, icon=True, title="Remove this backend")
               if len(used) > 1 else "<span class='muted' title='an alias needs ≥1 backend'>—</span>")
-        rows += f"<tr><td>{_esc(bn)}</td><td class='acts'>{rm}</td></tr>"
+        vram_cells = ""
+        if vram:
+            s = nodeprofile.vram_summary(by_backend.get(bn) or [])
+            bt_mib = _backend_total_mib(str(bn or ""))
+            total_mib = bt_mib if bt_mib is not None else (float(s["total"]) if s and s.get("total") else None)
+            tot_txt = _vram_gb(total_mib) if total_mib is not None else "—"
+            if s:
+                use_proc = s["proc_avg"] is not None
+                avg_mib = s["proc_avg"] if use_proc else s["dev_avg"]
+                max_mib = s["proc_max"] if use_proc else s["dev_max"]
+                dev_sfx = "" if use_proc else " (device)"
+                dev_ttl = "" if use_proc else ' title="whole device incl. other processes"'
+                avg_style = ""
+                if avg_mib is not None and total_mib and total_mib > 0:
+                    ratio = avg_mib / total_mib
+                    if ratio > 1.0:
+                        avg_style = ' style="color:#f87171"'
+                    elif ratio > 0.9:
+                        avg_style = ' style="color:#fbbf24"'
+                vram_cells = (f"<td{avg_style}{dev_ttl}>{_vram_gb(avg_mib)}{dev_sfx}</td>"
+                              f"<td{dev_ttl}>{_vram_gb(max_mib)}{dev_sfx}</td>"
+                              f"<td>{s['runs']}</td><td>{tot_txt}</td>")
+            else:
+                vram_cells = f"<td>—</td><td>—</td><td>0</td><td>{tot_txt}</td>"
+        rows += f"<tr><td>{_esc(bn)}</td>{vram_cells}<td class='acts'>{rm}</td></tr>"
+
+    tbl_hint = ""
+    measured = ""
+    if vram:
+        tbl_hint = "<p class='hint'>VRAM = peak per run held by ComfyUI's torch, mean of the last 10 runs.</p>"
+        all_s = nodeprofile.vram_summary([r for recs in by_backend.values() for r in recs])
+        if all_s:
+            use_proc = all_s["proc_avg"] is not None
+            avg_mib = all_s["proc_avg"] if use_proc else all_s["dev_avg"]
+            max_mib = all_s["proc_max"] if use_proc else all_s["dev_max"]
+            if use_proc:
+                measured = (f"<p class='hint'>Measured for this alias: Ø {_vram_gb(avg_mib)} "
+                            f"(max {_vram_gb(max_mib)}, {all_s['runs']} runs) — ComfyUI process VRAM</p>")
+            else:
+                measured = (f'<p class=\'hint\' title="whole device incl. other processes">'
+                            f"Measured for this alias: Ø {_vram_gb(avg_mib)} "
+                            f"(max {_vram_gb(max_mib)}, {all_s['runs']} runs) (device)</p>")
     add_opts = [b["name"] for b in _gen_backends()
                 if b["name"] not in used and _same_kind(cands, b["name"])]
     add_sel = ""
     if add_opts:
-        opts = "".join(f"<option>{_esc(o)}</option>" for o in add_opts)
+        def _opt(o: str) -> str:
+            om = _backend_total_mib(o) if vram else None
+            if om is not None:
+                return f'<option value="{_esc(o)}">{_esc(o)} — {_vram_gb(om)} VRAM</option>'
+            return f"<option>{_esc(o)}</option>"
+        opts = "".join(_opt(o) for o in add_opts)
         add_sel = _add_select(f"/ui/mapping/cand-add?alias={_q(alias)}&backend=",
                               f'<option value="">+ Add backend…</option>{opts}')
-    return (f"<table class='pins'><tr><th>allowed backend</th><th></th></tr>{rows}</table>{add_sel}")
+    vram_th = "<th>Ø VRAM</th><th>max</th><th>runs</th><th>backend VRAM</th>" if vram else ""
+    return (f"<table class='pins{' vram' if vram else ''}'><tr><th>allowed backend</th>{vram_th}<th></th></tr>{rows}</table>"
+            f"{tbl_hint}{measured}{add_sel}")
 
 
 _PIN_CSS_JS = ("<style>.ptabs{display:flex;gap:4px;margin:10px 0 0;flex-wrap:wrap}"
@@ -8232,6 +8303,7 @@ def _rename_gen_alias(alias: str, f: dict) -> tuple:
         logger.info(f"ui: rename '{alias}' → '{new_alias}' refused (name taken)")
         return alias, new_alias
     store.delete(alias)                # rename: move under the new name
+    jobs.rename_profile_alias(alias, new_alias)
     return new_alias, ""
 
 
@@ -8486,6 +8558,7 @@ async def delete(request: Request):
     alias = request.query_params.get("alias", "").strip()
     if alias:
         store.delete(alias)
+        jobs.delete_profile_alias(alias)
     return RedirectResponse("/ui/aliases?sub=media", status_code=303)
 
 

@@ -25,8 +25,11 @@ Rules that would fail silently (pinned in tests/test_node_profile.py):
     runs as internal children, and the record must name the node of the workflow.
 
 Beside the seconds a run records what the DEVICE was doing (`note_hw`): GPU load and
-VRAM in use, booked on the node that was running, plus a short curve of the whole run.
-Display only — `build`/`overall` never read it. Its silent traps:
+VRAM in use, booked on the node that was running, plus a short curve of the whole run,
+and ComfyUI's own PyTorch reservation (`vram_proc`: `torch_vram_total` from
+`/system_stats` via `parse_torch_vram`, summarised over recent runs by `vram_summary`
+without other processes on the box). Display only — `build`/`overall` never read it.
+Its silent traps:
   - a monitor that cannot read a value says -1 (Crystools' VRAM on unified memory):
     that is "no sample", never a number;
   - a sample taken while no node runs belongs to the curve, to no node — and one
@@ -166,6 +169,16 @@ def parse_system_stats(body) -> tuple:
     return None, None
 
 
+def parse_torch_vram(body) -> Optional[int]:
+    """ComfyUI's own PyTorch VRAM reservation in bytes (`torch_vram_total` summed over
+    all dict devices with a valid reading in /system_stats), or None when none is valid."""
+    devs = body.get("devices") if isinstance(body, dict) else None
+    vals = [_num(d.get("torch_vram_total"))
+            for d in (devs if isinstance(devs, list) else []) if isinstance(d, dict)]
+    good = [int(v) for v in vals if v is not None]
+    return sum(good) if good else None
+
+
 def parse_monitor(data) -> tuple:
     """(GPU load %, VRAM bytes in use, VRAM bytes total) from a `crystools.monitor`
     /ws message — each None when the plugin could not read it (it sends -1)."""
@@ -178,29 +191,32 @@ def parse_monitor(data) -> tuple:
 
 
 def note_hw(run: dict, now: float, gpu=None, vram=None, vram_total=None,
-            vram2=None, vram2_total=None) -> None:
+            vram2=None, vram2_total=None, vram_proc=None) -> None:
     """Book one device reading: on the running node (mean GPU load, peak VRAM) and on
     the run's curves. Nothing is booked before the run EXECUTES (`exec_at`): a prompt
     waiting behind another one would record that other job's load as its own.
 
     `vram` is the probe's reading (/system_stats), `vram2` the monitor's: two sources
     that count differently, so they never share a series — `record` uses the second
-    only when the first never arrived.
+    only when the first never arrived. `vram_proc` is ComfyUI's own `torch_vram_total`.
 
-    `run["hw"]`: nodes {node: [gpu_sum, gpu_n, vram_peak, vram2_peak]}, gpu / vram /
-    vram2 [[t, value]…], gpu_sum / gpu_n (the run's mean — the curve is merged, so it
-    cannot give one), vram_total / vram2_total."""
+    `run["hw"]`: nodes {node: [gpu_sum, gpu_n, vram_peak, vram2_peak, vram_proc_peak]},
+    gpu / vram / vram2 / vram_proc [[t, value]…], gpu_sum / gpu_n (the run's mean —
+    the curve is merged, so it cannot give one), vram_total / vram2_total."""
     if run.get("exec_at") is None:
         return
     gpu = _num(gpu, 100.0)
+    vram_proc = _num(vram_proc)
     mem = {"vram": (_num(vram), _num(vram_total)), "vram2": (_num(vram2), _num(vram2_total))}
-    if gpu is None and mem["vram"][0] is None and mem["vram2"][0] is None:
+    if gpu is None and mem["vram"][0] is None and mem["vram2"][0] is None and vram_proc is None:
         return
     hw = run.setdefault("hw", {"nodes": {}, "gpu": [], "vram": [], "vram2": [],
-                               "gpu_sum": 0.0, "gpu_n": 0,
+                               "vram_proc": [], "gpu_sum": 0.0, "gpu_n": 0,
                                "vram_total": 0.0, "vram2_total": 0.0})
     cur = run.get("cur")
-    acc = hw["nodes"].setdefault(cur, [0.0, 0, None, None]) if cur is not None else None
+    acc = hw["nodes"].setdefault(cur, [0.0, 0, None, None, None]) if cur is not None else None
+    if isinstance(acc, list) and len(acc) < 5:
+        acc.extend([None] * (5 - len(acc)))
     if gpu is not None:
         _raw_add(hw["gpu"], now, gpu, _mean2)
         hw["gpu_sum"] += gpu
@@ -217,6 +233,10 @@ def note_hw(run: dict, now: float, gpu=None, vram=None, vram_total=None,
         _raw_add(hw[key], now, used, max)
         if acc is not None:
             acc[i] = used if acc[i] is None else max(acc[i], used)
+    if vram_proc is not None:
+        _raw_add(hw.setdefault("vram_proc", []), now, vram_proc, max)
+        if acc is not None:
+            acc[4] = vram_proc if acc[4] is None else max(acc[4], vram_proc)
 
 
 def _mean2(a: float, b: float) -> float:
@@ -257,25 +277,30 @@ def _vram_source(hw: dict) -> tuple:
 
 def _hw_record(hw: dict) -> dict:
     """The run-level `hw` block of a record ({} without samples): two curves of at
-    most HW_POINTS points over the same time span, mean load, peak and total VRAM
-    (MiB — bytes would triple the size of every job row)."""
+    most HW_POINTS points over the same time span, mean load, peak and total VRAM,
+    plus `vram_proc_max` when torch VRAM was sampled (MiB — bytes would triple the
+    size of every job row)."""
     key, _ = _vram_source(hw)
     gpu, vram = hw.get("gpu") or [], hw.get(key) or []
-    if not gpu and not vram:
+    vram_proc = hw.get("vram_proc") or []
+    if not gpu and not vram and not vram_proc:
         return {}
-    ts = [p[0] for p in gpu + vram]
-    t0, t1 = min(ts), max(ts)
-    n = max(1, min(HW_POINTS, max(len(gpu), len(vram))))
     out = {}
-    if gpu:
-        out["gpu"] = [int(round(v)) for v in
-                      _condense(gpu, t0, t1, n, lambda b: sum(b) / len(b))]
-        out["gpu_avg"] = int(round(hw["gpu_sum"] / hw["gpu_n"]))
-    if vram:
-        out["vram"] = [_mib(v) for v in _condense(vram, t0, t1, n, max)]
-        out["vram_max"] = _mib(max(p[1] for p in vram))
-        if hw.get(key + "_total"):
-            out["vram_total"] = _mib(hw[key + "_total"])
+    if gpu or vram:
+        ts = [p[0] for p in gpu + vram]
+        t0, t1 = min(ts), max(ts)
+        n = max(1, min(HW_POINTS, max(len(gpu), len(vram))))
+        if gpu:
+            out["gpu"] = [int(round(v)) for v in
+                          _condense(gpu, t0, t1, n, lambda b: sum(b) / len(b))]
+            out["gpu_avg"] = int(round(hw["gpu_sum"] / hw["gpu_n"]))
+        if vram:
+            out["vram"] = [_mib(v) for v in _condense(vram, t0, t1, n, max)]
+            out["vram_max"] = _mib(max(p[1] for p in vram))
+            if hw.get(key + "_total"):
+                out["vram_total"] = _mib(hw[key + "_total"])
+    if vram_proc:
+        out["vram_proc_max"] = _mib(max(p[1] for p in vram_proc))
     return out
 
 
@@ -284,8 +309,43 @@ def _hw_node(hw: dict, node: str) -> dict:
     if not acc:
         return {}
     peak = acc[_vram_source(hw)[1]]
+    proc = acc[4] if len(acc) > 4 else None
     return {**({"gpu": int(round(acc[0] / acc[1]))} if acc[1] else {}),
-            **({"vram": _mib(peak)} if peak is not None else {})}
+            **({"vram": _mib(peak)} if peak is not None else {}),
+            **({"vram_proc": _mib(proc)} if proc is not None else {})}
+
+
+def vram_summary(records: Iterable[dict]) -> Optional[dict]:
+    """VRAM summary (MiB ints) across `node_times` records, or None when none has a
+    usable `vram_proc_max` or `vram_max` reading."""
+    procs, devs, totals = [], [], []
+    runs = 0
+    for rec in records or ():
+        hw = rec.get("hw") if isinstance(rec, dict) else None
+        if not isinstance(hw, dict):
+            continue
+        p = _num(hw.get("vram_proc_max"))
+        d = _num(hw.get("vram_max"))
+        t = _num(hw.get("vram_total"))
+        if t:
+            totals.append(t)
+        if p is None and d is None:
+            continue
+        runs += 1
+        if p is not None:
+            procs.append(p)
+        if d is not None:
+            devs.append(d)
+    if runs == 0:
+        return None
+    return {
+        "runs": runs,
+        "proc_avg": int(round(sum(procs) / len(procs))) if procs else None,
+        "proc_max": int(round(max(procs))) if procs else None,
+        "dev_avg": int(round(sum(devs) / len(devs))) if devs else None,
+        "dev_max": int(round(max(devs))) if devs else None,
+        "total": int(round(max(totals))) if totals else None,
+    }
 
 
 def _hw_parts(run: dict, order: list) -> tuple:

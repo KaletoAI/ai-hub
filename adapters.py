@@ -3946,6 +3946,7 @@ class ComfyUIAdapter(BackendAdapter):
         self.last_restart_result: str = ""    # "" | running | ok | timeout | no-manager
         self._prompts: dict = {}              # job id → the ComfyUI prompt it runs (cancel target)
         self._oi_cache: Optional[tuple] = None  # (sha256 of /object_info, its parsed result)
+        self.device_vram_total: Optional[int] = None
 
     async def discover(self, client: httpx.AsyncClient) -> Capabilities:
         url = self.backend["url"].rstrip("/")
@@ -3968,7 +3969,21 @@ class ComfyUIAdapter(BackendAdapter):
         qr = await client.get(f"{url}/queue", timeout=_COMFY_DISCOVERY_TIMEOUT)
         qr.raise_for_status()
         self._check_executor(qr.json())               # raises ComfyExecutorStuck → DOWN path
+        await self._probe_device_vram(client, url)
         return caps
+
+    async def _probe_device_vram(self, client: httpx.AsyncClient, url: str) -> None:
+        """Best-effort total device VRAM (bytes) from /system_stats — never fails
+        discovery, and any error or non-200 leaves the previous value standing."""
+        try:
+            r = await client.get(f"{url}/system_stats", timeout=3.0)
+            if r.status_code != 200:
+                return
+            _, total = nodeprofile.parse_system_stats(r.json())
+            if total:
+                self.device_vram_total = total
+        except Exception:
+            pass
 
     def _check_executor(self, queue: dict) -> None:
         """Watchdog: prompts waiting while nothing runs, same head prompt across
@@ -4005,14 +4020,16 @@ class ComfyUIAdapter(BackendAdapter):
         self.adopt_discovery(old)
 
     def adopt_discovery(self, old: BackendAdapter) -> None:
-        """The slot-type cache and the watchdog — while the URL is unchanged (a poll of
-        the old host says nothing about the new one)."""
+        """The slot-type cache, watchdog and device VRAM — while the URL is unchanged
+        (a poll of the old host says nothing about the new one)."""
         if isinstance(old, ComfyUIAdapter) and old.backend.get("url") == self.backend.get("url"):
             self._node_types = old._node_types
             self._field_specs = old._field_specs
             self._oi_cache = old._oi_cache
             self._stuck_head, self._stuck_since = old._stuck_head, old._stuck_since
             self.exec_stuck = old.exec_stuck
+            if old.device_vram_total is not None:
+                self.device_vram_total = old.device_vram_total
 
     async def cancel(self, job_id: str = "") -> None:
         """Stop the prompt job `job_id` submitted here — only that one (_stop_prompt). A job
@@ -4695,10 +4712,12 @@ class ComfyUIAdapter(BackendAdapter):
             r = await client.get(f"{url}/system_stats", timeout=3.0)
             if r.status_code != 200:
                 return
-            used, total = nodeprofile.parse_system_stats(r.json())
-            if used is not None:
+            body = r.json()
+            used, total = nodeprofile.parse_system_stats(body)
+            proc = nodeprofile.parse_torch_vram(body)
+            if used is not None or proc is not None:
                 nodeprofile.note_hw(ws_state["run"], time.monotonic(),
-                                    vram=used, vram_total=total)
+                                    vram=used, vram_total=total, vram_proc=proc)
         if log_on:
             logger.info(f"→ [{bname}] queued {prompt_id} (workflow {os.path.basename(req.workflow or '?')})")
         if req.job_id:

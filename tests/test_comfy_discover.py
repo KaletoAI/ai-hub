@@ -111,6 +111,47 @@ class Discover(unittest.TestCase):
         with self.assertRaises(adapters.ComfyExecutorStuck):
             asyncio.run(a.discover(client))
 
+    def test_device_vram_probe_is_best_effort_and_adopted_on_same_url(self):
+        """/system_stats 200 populates `device_vram_total`; a later 500 or transport
+        error never fails `discover` and keeps the last known total; `adopt_discovery`
+        carries it across same-URL adapter replacements only."""
+        mode = {"stats": "ok"}
+
+        def handler(request):
+            p = request.url.path
+            if p == "/object_info":
+                return httpx.Response(200, content=json.dumps(_OBJECT_INFO).encode())
+            if p == "/queue":
+                return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+            if p == "/system_stats":
+                if mode["stats"] == "ok":
+                    return httpx.Response(200, json={"devices": [
+                        {"vram_total": 24 << 30, "vram_free": 20 << 30}]})
+                if mode["stats"] == "500":
+                    return httpx.Response(500, text="boom")
+                raise httpx.ConnectError("stats down")
+            return httpx.Response(404)
+
+        a, _ = _adapter({})
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        caps = asyncio.run(a.discover(client))
+        self.assertEqual(caps.models, {"sdxl.safetensors", "flux.gguf"})
+        self.assertEqual(a.device_vram_total, 24 << 30)
+
+        for bad in ("500", "exc"):
+            mode["stats"] = bad
+            caps2 = asyncio.run(a.discover(client))
+            self.assertEqual(caps2.models, {"sdxl.safetensors", "flux.gguf"})
+            self.assertEqual(a.device_vram_total, 24 << 30)
+
+        same = adapters.ComfyUIAdapter({"name": "gpu", "type": "comfyui", "url": "http://comfy:8188"}, a.ctx)
+        same.adopt_discovery(a)
+        self.assertEqual(same.device_vram_total, 24 << 30)
+
+        other = adapters.ComfyUIAdapter({"name": "gpu", "type": "comfyui", "url": "http://other:8188"}, a.ctx)
+        other.adopt_discovery(a)
+        self.assertIsNone(other.device_vram_total)
+
 
 class NoCredentialsToComfy(unittest.TestCase):
     """A Thunder backend carries the Thunder API TOKEN in its `api_key` (it pays for the

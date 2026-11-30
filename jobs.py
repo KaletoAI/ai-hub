@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 _DB_PATH = "jobs.db"
 _BLOB_DIR = "jobs"
 _DEFAULT_TTL = 86400
+PROFILE_KEEP = 10
 _active = False
 
 _EXT_BY_MIME = {
@@ -78,10 +79,84 @@ def init(db_path: str = "jobs.db", blob_dir: str = "jobs", default_ttl_s: int = 
             c.execute("ALTER TABLE jobs DROP COLUMN stage")
         if "started" not in cols:              # migrate: run start, so durations exclude the queue wait
             c.execute("ALTER TABLE jobs ADD COLUMN started INTEGER")
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS run_profile (
+                job_id      TEXT PRIMARY KEY,
+                alias       TEXT NOT NULL,
+                backend     TEXT NOT NULL,
+                finished    INTEGER NOT NULL,
+                record_json TEXT NOT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS run_profile_ab ON run_profile(alias, backend, finished)")
+        backfilled = _backfill_run_profile(c)
     logger.info(f"jobs: store at {_DB_PATH}, blobs in {_BLOB_DIR}/ (default ttl {_DEFAULT_TTL}s)")
+    if backfilled:
+        logger.info(f"jobs: backfilled {backfilled} run_profile record(s) from done jobs")
     n = reconcile_orphans()
     if n:
         logger.info(f"jobs: reconciled {n} orphaned running/queued job(s) → failed (process restart)")
+
+
+def _compact_record(rec: dict) -> dict:
+    """Copy a `node_times` record without the `hw` curves (list values): scalars in `hw`
+    and `nodes`/`cached`/`total_s`/`wait_s`/`v` stay unchanged."""
+    out = dict(rec)
+    hw = rec.get("hw")
+    if isinstance(hw, dict):
+        out["hw"] = {k: v for k, v in hw.items() if not isinstance(v, list)}
+    return out
+
+
+def _trim_profile(c, alias: str, backend: str) -> None:
+    c.execute(
+        "DELETE FROM run_profile WHERE alias = ? AND backend = ? AND rowid NOT IN ("
+        "  SELECT rowid FROM run_profile WHERE alias = ? AND backend = ? "
+        "  ORDER BY finished DESC, rowid DESC LIMIT ?"
+        ")",
+        (alias, backend, alias, backend, PROFILE_KEEP),
+    )
+
+
+def _keep_profile(c, job_id: str, alias: str, backend: str, rec: dict, finished: int) -> None:
+    c.execute(
+        "INSERT OR REPLACE INTO run_profile (job_id, alias, backend, finished, record_json) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (job_id, alias, backend, int(finished), json.dumps(_compact_record(rec))),
+    )
+    _trim_profile(c, alias, backend)
+
+
+def _backfill_run_profile(c) -> int:
+    """Populate an empty `run_profile` table once from existing `done` jobs."""
+    if c.execute("SELECT 1 FROM run_profile LIMIT 1").fetchone() is not None:
+        return 0
+    rows = c.execute(
+        "SELECT id, alias, backend, updated, meta_json FROM jobs "
+        "WHERE status = 'done' AND meta_json LIKE '%\"node_times\"%' "
+        "ORDER BY created ASC, rowid ASC"
+    ).fetchall()
+    pairs = set()
+    for r in rows:
+        alias, backend = r["alias"], r["backend"]
+        if not alias or not backend or not r["meta_json"]:
+            continue
+        try:
+            meta = json.loads(r["meta_json"])
+        except Exception:
+            continue
+        rec = meta.get("node_times") if isinstance(meta, dict) else None
+        if not isinstance(rec, dict):
+            continue
+        c.execute(
+            "INSERT OR REPLACE INTO run_profile (job_id, alias, backend, finished, record_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (r["id"], alias, backend, int(r["updated"] or 0), json.dumps(_compact_record(rec))),
+        )
+        pairs.add((alias, backend))
+    for alias, backend in pairs:
+        _trim_profile(c, alias, backend)
+    return c.execute("SELECT COUNT(*) FROM run_profile").fetchone()[0] if pairs else 0
 
 
 @contextmanager
@@ -253,29 +328,72 @@ def median_duration(alias: str, backend: Optional[str] = None, limit: int = 10) 
 
 
 def node_time_records(alias: str, backend: Optional[str] = None, limit: int = 10) -> list:
-    """The `meta.node_times` of the last `limit` DONE jobs of an alias (optionally one
-    backend) that carry one, newest first — the input of nodeprofile.build. Jobs that
-    ran without the ws feed (no record) are skipped, not counted against `limit`."""
+    """The `node_times` of the last `limit` DONE runs of an alias (optionally one
+    backend) from `run_profile`, newest first — the input of nodeprofile.build.
+    Survives TTL pruning of `jobs`."""
     if not _active:
         return []
-    q = ("SELECT meta_json FROM jobs WHERE status = 'done' AND alias = ? "
-         "AND meta_json LIKE '%\"node_times\"%'")
+    q = "SELECT record_json FROM run_profile WHERE alias = ?"
     args: list = [alias]
     if backend:
         q += " AND backend = ?"
         args.append(backend)
-    q += " ORDER BY created DESC LIMIT ?"
+    q += " ORDER BY finished DESC, rowid DESC LIMIT ?"
     args.append(limit)
     out = []
     with _conn() as c:
         for (raw,) in c.execute(q, args):
             try:
-                rec = (json.loads(raw) or {}).get("node_times")
+                rec = json.loads(raw)
             except Exception:
                 continue
             if isinstance(rec, dict):
                 out.append(rec)
     return out
+
+
+def profile_records_by_backend(alias: str) -> dict:
+    """`{backend: [record, …]}` from `run_profile` for `alias`, newest first."""
+    if not _active or not alias:
+        return {}
+    out: dict = {}
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT backend, record_json FROM run_profile WHERE alias = ? "
+            "ORDER BY finished DESC, rowid DESC",
+            (alias,),
+        ).fetchall()
+    for backend, raw in rows:
+        if not backend:
+            continue
+        try:
+            rec = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(rec, dict):
+            out.setdefault(backend, []).append(rec)
+    return out
+
+
+def rename_profile_alias(old: str, new: str) -> None:
+    """Move `run_profile` records when an alias is renamed."""
+    if not _active or not old or not new or old == new:
+        return
+    with _conn() as c:
+        c.execute("UPDATE run_profile SET alias = ? WHERE alias = ?", (new, old))
+        backends = [r[0] for r in c.execute(
+            "SELECT DISTINCT backend FROM run_profile WHERE alias = ?", (new,)
+        ).fetchall()]
+        for backend in backends:
+            _trim_profile(c, new, backend)
+
+
+def delete_profile_alias(alias: str) -> None:
+    """Remove all `run_profile` records of a deleted alias."""
+    if not _active or not alias:
+        return
+    with _conn() as c:
+        c.execute("DELETE FROM run_profile WHERE alias = ?", (alias,))
 
 
 def gen_stats_rows() -> list:
@@ -503,12 +621,21 @@ def complete_json(job_id: str, payload, meta: Optional[dict] = None) -> None:
 def _mark_done(c, job_id: str, meta: dict, results: list) -> None:
     """The one done-UPDATE. Re-points `backend` to where the job actually ran
     (meta['backend']) — after a failover that differs from the create() value."""
+    now = int(time.time())
     sets = "status='done', error=NULL, updated=?, result_count=?, results_json=?, meta_json=?"
-    args = [int(time.time()), len(results), json.dumps(results), json.dumps(meta)]
+    args = [now, len(results), json.dumps(results), json.dumps(meta)]
     if meta.get("backend"):
         sets += ", backend=?"
         args.append(meta["backend"])
-    c.execute(f"UPDATE jobs SET {sets} WHERE id=? AND {_LIVE}", (*args, job_id))
+    cur = c.execute(f"UPDATE jobs SET {sets} WHERE id=? AND {_LIVE}", (*args, job_id))
+    rec = meta.get("node_times") if isinstance(meta, dict) else None
+    if cur.rowcount == 1 and isinstance(rec, dict):
+        try:
+            row = c.execute("SELECT alias, backend FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row and row["alias"] and row["backend"]:
+                _keep_profile(c, job_id, row["alias"], row["backend"], rec, now)
+        except Exception as e:
+            logger.warning(f"jobs: failed to persist run_profile for job {job_id}: {e}")
 
 
 def _read_meta(c, job_id: str) -> dict:

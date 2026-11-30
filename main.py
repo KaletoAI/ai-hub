@@ -10258,9 +10258,16 @@ def llm_backends_info() -> list[dict]:
             for b in backends if _is_llm(b)]
 
 
+def _backend_vram_total(name: str) -> Optional[int]:
+    """Discovered total device VRAM (bytes) of the ComfyUI backend `name`, or None."""
+    b = next((x for x in backends if x["name"] == name and x.get("type") == "comfyui"), None)
+    return getattr(backend_adapters.get(backend_id(b)), "device_vram_total", None) if b else None
+
+
 # Wire the UI to the generation core, the ComfyUI backends, the status snapshot,
 # and the backend-change hook.
 admin.bind(runpod_probe=runpod_probe, runpod_object_info=runpod_object_info,
+           backend_vram_total=_backend_vram_total,
            comfy_backends=lambda: [b for b in backends if b.get("type") == "comfyui"],
            gen_backends=lambda: [b for b in backends if _is_gen(b)],
            generation_models=lambda: generation_models_info(console=True),

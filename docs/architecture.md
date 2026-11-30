@@ -352,6 +352,27 @@ as its own single-flight task, so a hanging probe never delays a poll tick, its 
 never ends a job, and it never counts as "reachable" for `disconnect_grace`. The job
 page shows only the columns that have data (no monitor → VRAM only; old rows → the
 old table) and says the values are the whole device's, not the job's.
+**Persistent run profile** (`jobs.run_profile` + `nodeprofile.parse_torch_vram` /
+`vram_summary`): `jobs.prune_once` deletes finished `jobs` rows past their TTL, which
+used to wipe both the whole-workflow progress profile (`jobs.node_time_records`) and
+any measured VRAM footprint of an idle alias. `_mark_done` therefore also writes a
+compacted copy (`_compact_record`: the 60-point `hw` curves stripped, scalars and node
+times kept) into `run_profile (job_id, alias, backend, finished, record_json)` (index
+`run_profile_ab`), trimmed per `(alias, backend)` to `PROFILE_KEEP` (10) newest runs and
+never touched by `prune_once` or `_delete`; `jobs.init` backfills it once when empty
+from existing `done` jobs, and console alias rename/delete move or drop its rows
+(`rename_profile_alias` / `delete_profile_alias`). Alongside whole-device VRAM,
+`sample_vram` records `vram_proc` = summed `torch_vram_total` from `/system_stats`
+(`parse_torch_vram` → `hw.vram_proc_max` + node `vram_proc`): ComfyUI's own PyTorch
+reservation without other processes on the box (excluding the CUDA context overhead),
+falling back to whole-device VRAM marked `(device)` for older records. `ComfyUIAdapter`
+probes `device_vram_total` best-effort via `/system_stats` at the end of `discover()`
+(any error or non-200 is swallowed and keeps the previous value; same-URL
+`adopt_discovery` carries it over), bound into `admin._backends_section` via
+`main._backend_vram_total` so the alias editor shows `Ø VRAM` / `max` / `runs` next to
+each backend's total VRAM (amber > 90 %, red > 100 %) and labels `+ Add backend…`
+options with `— X GB VRAM` when known. Pinned in `test_run_profile.py`,
+`test_node_profile.py` (`HwSamples`) and `test_comfy_discover.py`.
 `suggest_mapping()` is only an auto-detect pre-fill. ComfyUI `/prompt`
 rejections are translated to readable per-node errors (node title, class,
 field, offending request param) via `_comfy_prompt_error`; raw body stays the
@@ -4259,4 +4280,9 @@ must equal a local ComfyUI's; pins the status table, the two clocks, the settled
 trace and `main._billed_cloud_task`, a COMPLETED result found while giving up, the
 startup orphan cancel, the probe record's endpoint check, the name
 clash and the url rule).
+`test_run_profile.py` (the persistent `run_profile` table and alias-editor VRAM view:
+pruned job rows used to erase an alias's timing profile and VRAM measurements — pins
+survival across `prune_once`, per-(alias, backend) trim to 10, startup backfill, curve
+compaction, terminal/failed/no-`node_times` exclusion, alias rename/delete propagation,
+and `admin._backends_section` VRAM columns, warning colours and option labels).
 Run them all with `python -m unittest discover -s tests -t .` (no runner dependency).
