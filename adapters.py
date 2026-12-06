@@ -4133,7 +4133,9 @@ class ComfyUIAdapter(BackendAdapter):
         """Widget specs (`choices`, numeric bounds, `audio_upload`) for `classes` from
         the discovery cache, lazily fetching `/object_info/{cls}` only before the first
         full discovery poll (once `_oi_cache` is populated, every installed class is
-        already in `_node_types` / `_field_specs`)."""
+        already in `_node_types` / `_field_specs`). Aborts on the first
+        `httpx.TransportError` instead of spending a 5 s timeout per class on an
+        unreachable host."""
         if self._oi_cache is not None:
             return self._field_specs
         need = {str(c) for c in (classes or ())
@@ -4154,6 +4156,10 @@ class ComfyUIAdapter(BackendAdapter):
                             spec = _field_spec_entry(info)
                             if spec:
                                 self._field_specs[cls] = spec
+                except httpx.TransportError as e:
+                    logger.debug(f"[{self.name}] object_info for schema class '{cls}' "
+                                 f"unavailable ({type(e).__name__}) — aborting live probe")
+                    break
                 except Exception as e:
                     logger.debug(f"[{self.name}] object_info for schema class '{cls}' "
                                  f"unavailable ({type(e).__name__})")

@@ -606,7 +606,12 @@ loop alongside `_node_types`, and `gen_alias_schema` enriches `params[]` (follow
 outgoing links from mapped primitive nodes while skipping `LoadAudio` file combos so
 `ComfyUI/input/` filenames never leak into `choices`), fills `files[].accept` on audio
 upload slots, and adds a standardized top-level `"tts"` semantic block (`adapters.tts_schema`)
-for TTS aliases (and cloud TTS models). `/v1/models` and `/v1/models/{id}` carry
+for TTS aliases (and cloud TTS models). Live `/object_info/{cls}` fallbacks in
+`_schema_field_specs` run only on enabled ComfyUI backends without a `backend_error`,
+treat classes already in any candidate's `_node_types` (link-only nodes without widgets)
+as known, and `ComfyUIAdapter.field_specs_for` aborts after the first
+`httpx.TransportError` instead of spending a 5 s timeout per class on a dead host
+(measured 2026-12-06: 12–18 s per schema call; `test_schema_field_specs_offline.py`). `/v1/models` and `/v1/models/{id}` carry
 optional `"task"` (`tts|music|stt|sfx` via `model_kinds.audio_task`) and `"local"`
 (`true` for LAN ComfyUI/local backends, `false` for cloud/paid/managed hosts), so
 music generators like `ACE-Step-1.5-XL` stored under legacy `text2audio` classify as
@@ -3692,6 +3697,10 @@ Every test file also says this in its own docstring; this is the overview.
   (changed adapter polls at once, DOWN retried on `health_check_interval`), a slow
   poll delays nobody and never runs twice, the request path in a transport fault's
   detail without its query, and the long timeout on all six NanoGPT catalogs.
+- `test_schema_field_specs_offline.py`: schema `/object_info/{cls}` live fallback
+  skipping disabled and discovery-errored backends, treating widgetless classes in
+  `_node_types` as known, keeping the unpolled-startup fallback, and aborting
+  `ComfyUIAdapter.field_specs_for` after the first transport error.
 
 
 `ls tests/test_*.py` is the count of record (seventy-eight files on 2026-10-03). There

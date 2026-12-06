@@ -5639,13 +5639,20 @@ async def gen_alias_lora(alias: str, name: str, request: Request,
 async def _schema_field_specs(cands: list, wf: dict, mapping: dict) -> dict:
     """Gather ComfyUI/RunPod `/object_info` field specs (`choices`, numeric bounds) for
     the mapped + downstream nodes of `wf` from cached adapter discovery, falling back to
-    a targeted `/object_info/{cls}` lookup on a healthy ComfyUI candidate when absent."""
+    a targeted `/object_info/{cls}` lookup only on enabled ComfyUI candidates without a
+    discovery error (healthy first).
+
+    Classes present in any candidate's `_node_types` without a `_field_specs` entry have
+    link-only inputs (no widgets) and are already known — treating them as missing caused
+    every schema call to probe disabled/unreachable backends at 5 s timeout per class
+    (12–18 s per schema call, measured 2026-12-06)."""
     if not (wf and mapping):
         return {}
     classes = adapters.comfy_schema_classes(wf, mapping)
     if not classes:
         return {}
     merged: dict = {}
+    known_node_types: set = set()
     live_ads: list = []
     for c in cands or []:
         if adapters.cloud_kind(c):
@@ -5657,7 +5664,8 @@ async def _schema_field_specs(cands: list, wf: dict, mapping: dict) -> dict:
                       if x.get("name") == c.get("backend") and adapters.backend_kind(x) == want), None)
         if b is None:
             continue
-        ad = backend_adapters.get(backend_id(b))
+        bid = backend_id(b)
+        ad = backend_adapters.get(bid)
         if ad is None:
             continue
         cached = getattr(ad, "_field_specs", None)
@@ -5665,16 +5673,23 @@ async def _schema_field_specs(cands: list, wf: dict, mapping: dict) -> dict:
             for cls, spec in cached.items():
                 if cls in classes and cls not in merged:
                     merged[cls] = spec
-        if hasattr(ad, "field_specs_for") and b.get("type") == "comfyui":
-            live_ads.append((bool(backend_healthy.get(backend_id(b))), ad))
-    missing = classes - set(merged)
+        nt = getattr(ad, "_node_types", None)
+        if isinstance(nt, dict):
+            known_node_types.update(nt)
+        if (hasattr(ad, "field_specs_for") and b.get("type") == "comfyui"
+                and b.get("enabled", True) and not backend_error.get(bid)):
+            live_ads.append((bool(backend_healthy.get(bid)), ad))
+    missing = classes - set(merged) - known_node_types
     if missing and live_ads:
         live_ads.sort(key=lambda pair: not pair[0])          # healthy backend first
         for _, ad in live_ads:
             fetched = await ad.field_specs_for(missing)
+            nt = getattr(ad, "_node_types", None)
             for cls in list(missing):
                 if cls in fetched:
                     merged[cls] = fetched[cls]
+                    missing.discard(cls)
+                elif isinstance(nt, dict) and cls in nt:
                     missing.discard(cls)
             if not missing:
                 break
