@@ -64,7 +64,8 @@ must be in both AND in `.gitignore`, or `rsync --delete` wipes it on prod: `conf
 `store.db` + `secret.key`, `stats.db*`, `jobs.db*`, `faults.db*`, `jobs/`, `calls/`,
 `voiceref/`, `thunder.key*`, `thunder-known_hosts/`, `thunder-ctl/`,
 `modelsrc.key*`, `modelsrc-known_hosts`, `power-keys/`, `power-known_hosts/`. Never commit any
-of them.
+of them. Gitignored sample workflows that live only on prod (a store alias may load one
+by path) need the same exclude — `tests/test_deploy_excludes.py` pins that.
 
 ## Architecture map
 

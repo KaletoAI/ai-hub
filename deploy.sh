@@ -22,6 +22,10 @@ RSYNC_EXCLUDES=(
     # Prod-only too: store/admin snapshots taken before risky edits, and photos
     # dropped next to the samples (seen in a --delete dry run on 2026-10-13).
     --exclude='backups/'     --exclude='sample_comfyui_workflows/*.heic*'
+    # Gitignored samples that live only on prod — a store alias may point at one (the
+    # fasth3 i2v workflow does): --delete wiped it on the next full deploy.
+    --exclude='sample_comfyui_workflows/video_fastvideo_fasth3_i2v*.json'
+    --exclude='sample_comfyui_workflows/*.pdf'
     --exclude='__pycache__/' --exclude='*.pyc'
     --exclude='.venv/'       --exclude='venv/'        --exclude='.env'
     --exclude='config.yaml'  --exclude='config.yaml.bak*'  --exclude='config.prod.yaml'
@@ -42,6 +46,8 @@ TAR_EXCLUDES=(
     --exclude='./skills-lock.json*'
     --exclude='./sample_comfyui_workflows/org'
     --exclude='./backups'     --exclude='./sample_comfyui_workflows/*.heic*'
+    --exclude='./sample_comfyui_workflows/video_fastvideo_fasth3_i2v*.json'
+    --exclude='./sample_comfyui_workflows/*.pdf'
     --exclude='__pycache__'   --exclude='*.pyc'
     --exclude='./.venv'       --exclude='./venv'        --exclude='./.env'
     --exclude='./config.yaml' --exclude='./config.yaml.bak*' --exclude='./config.prod.yaml'
