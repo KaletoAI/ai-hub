@@ -3182,9 +3182,12 @@ async def list_models(request: Request, authorization: Optional[str] = Header(No
             atask = next((t for cand, wf in zip(cands, wfs)
                           if (t := audio_task(cand, alias=alias, workflow=wf))), None)
             is_local = any(_cand_is_local(c) for c in cands) if cands else True
-            data.append(_with_audio_meta(
+            entry = _with_audio_meta(
                 {"id": alias, "object": "model", "created": now,
-                 "owned_by": f"ai-hub ({kind})"}, atask, is_local))
+                 "owned_by": f"ai-hub ({kind})"}, atask, is_local)
+            if store.alias_guide(cands)[0]:
+                entry["has_guide"] = True
+            data.append(entry)
             media_ids.append(alias)
     for row in generation_models_info():
         kinds = generation_types(row["candidate"])
@@ -3277,6 +3280,9 @@ async def get_model(model_id: str, authorization: Optional[str] = Header(None),
         if pricing:
             entry["pricing"] = pricing
         entry["prompt_max_chars"] = (await asyncio.to_thread(_prompt_limit, model_id))["max_chars"]
+        all_cands = await asyncio.to_thread(_gen_alias_cands, model_id)
+        if store.alias_guide(all_cands or [c for _, c in routes])[0]:
+            entry["has_guide"] = True
         return entry
     raise HTTPException(404, f"Model '{model_id}' not found")
 
@@ -5703,7 +5709,8 @@ async def gen_alias_schema(alias: str, request: Request, authorization: Optional
     names (label, else param; both are accepted on requests) with type + default
     from the workflow (plus `/object_info` choices/bounds for ComfyUI), image slots
     with their empty behaviour, `files` (uploads that are not images — a mesh or
-    reference audio), optional `tts` semantic block, fps/frames raster, and where to
+    reference audio), optional `tts` semantic block, optional `guide` and
+    `prompt_template` authoring instructions, fps/frames raster, and where to
     list valid LoRAs."""
     await gate_request(authorization, request, alias, media=True)                # auth + allow-list
     cands = await asyncio.to_thread(_gen_alias_cands, alias)
@@ -5748,6 +5755,11 @@ async def gen_alias_schema(alias: str, request: Request, authorization: Optional
             out["frames_snap"] = cand["frames_snap"]     # frames land on snap·k+1
         if _mapping_param(mapping, "frames"):
             out["seconds_supported"] = True              # params.seconds → frames via fps
+    guide, prompt_template = store.alias_guide(cands)
+    if guide:
+        out["guide"] = guide
+    if prompt_template:
+        out["prompt_template"] = prompt_template
     return out
 
 

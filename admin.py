@@ -508,6 +508,9 @@ details.optblock{border:1px solid var(--line);border-radius:8px;padding:6px 10px
 details.optblock>summary{cursor:pointer;user-select:none;font-size:12px;color:var(--dim-2);padding:2px 0}
 details.optblock>summary:hover{color:var(--text-2)}
 details.optblock[open]>summary{margin-bottom:8px;border-bottom:1px solid #1c2129;padding-bottom:6px}
+.alias-guide{margin:0 0 12px}
+.alias-guide details.optblock{margin:0 0 6px}
+pre.guide-pre{white-space:pre-wrap;word-break:break-word;background:var(--input);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0;max-height:320px;overflow:auto;font:12px/1.5 ui-monospace,monospace}
 /* Managed hosts: the Backends-tab lifecycle card and the backend form's service block */
 fieldset.tblock{border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:14px 0 12px}
 fieldset.tblock>legend{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--dim-2);font-weight:600;padding:0 4px}
@@ -947,8 +950,20 @@ _COPY_JS = ("document.addEventListener('click',function(e){"
             "document.body.removeChild(t);b.focus();if(ok)d();};"
             "if(navigator.clipboard&&window.isSecureContext){"
             "navigator.clipboard.writeText(v).then(d,fb);return;}fb();});")
+# A `data-prompt-template` button (Playground guide block) writes its template into the
+# form's prompt / text control (`data-prompt-target`). Delegated here so no live state
+# or alias switch ever inserts an inline <script>.
+_TPL_JS = ("document.addEventListener('click',function(e){"
+           "var b=e.target&&e.target.closest?e.target.closest('[data-prompt-template]'):null;"
+           "if(!b)return;var f=b.form||b.closest('form');if(!f)return;"
+           "var k=b.getAttribute('data-prompt-target')||'p__prompt';"
+           "var t=f.elements.namedItem(k)||f.elements.namedItem('p__prompt')||f.elements.namedItem('input');"
+           "if(!t)return;t.value=b.getAttribute('data-prompt-template')||'';"
+           "if(t.focus)t.focus();if(t.dispatchEvent){"
+           "t.dispatchEvent(new Event('input',{bubbles:true}));"
+           "t.dispatchEvent(new Event('change',{bubbles:true}));}});")
 # Joined INTO the confirm script (one block) and followed by the empty action form.
-_CONFIRM_JS = (_CONFIRM_JS[:-len("</script>")] + _ACTION_JS + _COPY_JS + "</script>"
+_CONFIRM_JS = (_CONFIRM_JS[:-len("</script>")] + _ACTION_JS + _COPY_JS + _TPL_JS + "</script>"
                + f'<form id="{_ACT_FORM_ID}" method="post" hidden></form>')
 
 
@@ -6911,7 +6926,8 @@ async def mapping_legacy(request: Request):
 
 
 async def _mapping_view(qp, detail: Optional[str] = None, err: str = "",
-                        status: int = 200) -> HTMLResponse:
+                        status: int = 200, cands_override: Optional[list] = None,
+                        raw: Optional[dict] = None) -> HTMLResponse:
     """The Mapping tab for `qp`. A handler whose input was refused re-renders through
     here: `detail` replaces the right column (a create form with the typed values and
     the reason), `err` rides in the media editor's form bar — answered 400, never the
@@ -6938,11 +6954,12 @@ async def _mapping_view(qp, detail: Optional[str] = None, err: str = "",
         body = cols(list_html, _chat_editor(cedit) + _chat_alias_routes(_routing_snapshot(), cedit))
     elif qp.get("cnew"):
         body = cols(list_html, _chat_new_form())
-    elif iedit and store.get(iedit):
+    elif iedit and (cands_override or store.get(iedit)):
         # image editor (3 cols); the post-Save confirmation rides in the form bar so
         # Save leaves the editor's scroll position untouched
         editor, available = await _alias_editor(iedit, saved=bool(qp.get("saved")),
-                                                taken=qp.get("taken", ""), err=err)
+                                                taken=qp.get("taken", ""), err=err,
+                                                cands=cands_override, raw=raw)
         # wider editor (col 2), narrower Available fields (col 3) — see .cols.map3 CSS
         body = ('<div class="cols map3">'
                 f'<div class="col">{list_html}</div>'
@@ -7246,6 +7263,13 @@ async def update_workflow(request: Request):
     # them too: they are saved, and the editor comes back with the reason.
     taken = ""
     if "new_alias" in f:
+        guide_err = store.guide_length_error(str(f.get("guide", "") or ""),
+                                             str(f.get("prompt_template", "") or ""))
+        if guide_err:
+            preview = json.loads(json.dumps(cands))
+            _apply_update_form(preview, f)
+            return await _mapping_view({"edit": alias}, err=guide_err, status=400,
+                                       cands_override=preview, raw=f)
         _apply_update_form(cands, f)
         alias, taken = _rename_gen_alias(alias, f)
 
@@ -7962,6 +7986,7 @@ def _cloud_editor(kind: str, alias: str, cands: list, saved: bool = False, taken
             + f"<p class='hint'>Request fields for {_esc(vendor)} — what "
               f"<code>GET /v1/generations/{{alias}}/schema</code> advertises.{ign_hint}</p>"
             + f"<table class='pins'><tr><th>name</th><th>type</th></tr>{fields}</table>"
+            + _editor_guide_section(cands, raw)
             + "</form>" + picker_js
             + '<h2 style="margin-top:18px">Backends</h2>'
             + "<p class='hint'>Allowed backends for this alias — a job takes the fastest free one. "
@@ -7986,18 +8011,38 @@ def _saved_chip(saved: bool, taken: str = "", err: str = "") -> str:
             + (f"<span class='bad' style='margin-left:8px'>{_esc(err)}</span>" if err else ""))
 
 
-async def _alias_editor(alias: str, saved: bool = False, taken: str = "", err: str = "") -> str:
+def _editor_guide_section(cands: list, raw: Optional[dict] = None) -> str:
+    guide, tmpl = store.alias_guide(cands)
+    if raw is not None:
+        if "guide" in raw:
+            guide = str(raw.get("guide") or "")
+        if "prompt_template" in raw:
+            tmpl = str(raw.get("prompt_template") or "")
+    return ('<h2 style="margin-top:18px">Anleitung &amp; Vorlage</h2>'
+            "<p class='hint'>Optional authoring instructions and starter template exposed in "
+            "<code>GET /v1/generations/&lt;alias&gt;/schema</code> and the Playground "
+            f"(plain text, max {store.GUIDE_MAX_CHARS} chars each; blank removes the field).</p>"
+            + _field("Anleitung (guide)",
+                     _textarea("guide", guide, 6, "optional prompt format / usage instructions"),
+                     wide=True)
+            + _field("Prompt-Vorlage (prompt_template)",
+                     _textarea("prompt_template", tmpl, 4, "optional starter prompt template"),
+                     wide=True))
+
+
+async def _alias_editor(alias: str, saved: bool = False, taken: str = "", err: str = "",
+                        cands: Optional[list] = None, raw: Optional[dict] = None) -> str:
     """The alias editor as a single-column fragment for the master-detail right
     side (request fields + pinned values in one form, available fields below).
     `saved` renders the post-Save confirmation inside the sticky form bar (see
     .ok-chip — a stacked banner would shift the restored scroll position)."""
-    cands = store.get(alias)
+    cands = cands if cands is not None else store.get(alias)
     if not cands:
         return f'<p class="bad">alias \'{_esc(alias)}\' not found</p>'
     cand = cands[0]
     kind = adapters.cloud_kind(cand)             # no workflow, no mapping, no /object_info
     if kind:
-        return _cloud_editor(kind, alias, cands, saved, taken, err), _cloud_side(kind)
+        return _cloud_editor(kind, alias, cands, saved, taken, err, raw=raw), _cloud_side(kind)
     wf = cand.get("workflow_json")
     if wf is None and cand.get("workflow"):
         try:
@@ -8022,13 +8067,19 @@ async def _alias_editor(alias: str, saved: bool = False, taken: str = "", err: s
     # default ('text2img') yet have fps configured — configured fps must never
     # render its own editor fields invisible.
     is_video = "vid" in cur_task.lower() or any(c.get("fps") for c in cands)
+    fps_val = ((raw["fps"] if raw is not None and "fps" in raw else None)
+               if raw is not None and "fps" in raw else
+               str(next((c.get("fps") for c in cands if c.get("fps")), "") or ""))
+    snap_val = ((raw["frames_snap"] if raw is not None and "frames_snap" in raw else None)
+                if raw is not None and "frames_snap" in raw else
+                str(next((c.get("frames_snap") for c in cands if c.get("frames_snap")), "") or ""))
     form = (f'<form action="/ui/mapping/update" method="post" data-guard><input type="hidden" name="alias" value="{_esc(alias)}">'
             f'<div class="formbar"><h2 style="margin:0">{_esc(alias)}</h2>'
             f'{_btn("Save", submit=True)}{_btn("Cancel", "/ui/aliases?sub=media", "secondary")}'
             f'{_btn("⬇ Export", "/ui/mapping/export?alias=" + quote(alias), "secondary", title="Download the gateway-cleaned workflow JSON")}'
             + _saved_chip(saved, taken, err)
             + '</div>'
-            + _field("alias name", _inp("new_alias", alias), short=True)
+            + _field("alias name", _inp("new_alias", (raw or {}).get("new_alias", alias)), short=True)
             + _field("task", _task_select(cur_task, _TASK_VIDEO_JS), short=True)
             + '<h2 style="margin-top:18px">Update workflow</h2>'
             + "<p class='hint'>Replace the ComfyUI API JSON — request fields + pinned values are kept; "
@@ -8046,10 +8097,8 @@ async def _alias_editor(alias: str, saved: bool = False, taken: str = "", err: s
             + "<p class='hint'>Backends to try after the first on error. Blank = try all eligible · 0 = no failover.</p>"
             + f'<div id="gw-video" style="display:{"" if is_video else "none"}">'
             + '<h2 style="margin-top:18px">Video</h2>'
-            + _field("fps", _inp("fps", str(next((c.get("fps") for c in cands
-                                                  if c.get("fps")), "") or ""), typ="number"), short=True)
-            + _field("frames raster", _inp("frames_snap", str(next((c.get("frames_snap") for c in cands
-                                                                    if c.get("frames_snap")), "") or ""),
+            + _field("fps", _inp("fps", str(fps_val or ""), typ="number"), short=True)
+            + _field("frames raster", _inp("frames_snap", str(snap_val or ""),
                                            typ="number"), short=True)
             + "<p class='hint'><b>fps</b> enables <code>params.seconds</code> → frames "
               "(needs a request field named/labelled <code>frames</code>) and shows up in "
@@ -8068,6 +8117,7 @@ async def _alias_editor(alias: str, saved: bool = False, taken: str = "", err: s
             + pinned_block
             + _bypass_block(alias, cands, wf)
             + _output_section(wf, cands)
+            + _editor_guide_section(cands, raw)
             + '</form>' + _WFDIFF_DIALOG + pin_extra + _reorder_js())
     return form, _available_fields(alias, wf, mapped, oi)
 
@@ -8258,6 +8308,7 @@ async def cand_add(request: Request):
         new = json.loads(json.dumps(cands[0]))     # snapshot workflow+mapping (+retries)
         new["backend"] = backend
         new.pop("fallback", None)                  # legacy flag, no longer used
+        store.set_alias_guide([new], *store.alias_guide(cands))
         cands.append(new)
         store.upsert(alias, cands)
         logger.info(f"ui: alias '{alias}' + backend '{backend}'")
@@ -8282,6 +8333,12 @@ async def update(request: Request):
     cands = store.get(alias)
     if not alias or not cands:
         raise HTTPException(404, "alias not found")
+    guide_err = store.guide_length_error(f.get("guide", ""), f.get("prompt_template", ""))
+    if guide_err:
+        preview = json.loads(json.dumps(cands))
+        _apply_update_form(preview, f)
+        return await _mapping_view({"edit": alias}, err=guide_err, status=400,
+                                   cands_override=preview, raw=f)
     summary = _apply_update_form(cands, f)
     alias, taken = _rename_gen_alias(alias, f)
     store.upsert(alias, cands)         # every candidate — keeps the other allowed backends
@@ -8487,6 +8544,12 @@ def _apply_update_form(cands: list, f: dict) -> str:
             c["output_cases"] = out_cases
         if out_flat:                       # plain globs may accompany cases: unconditional extras
             c["output_globs"] = out_flat
+    cur_guide, cur_tmpl = store.alias_guide(cands)
+    store.set_alias_guide(
+        cands,
+        str(f.get("guide") or "") if "guide" in f else cur_guide,
+        str(f.get("prompt_template") or "") if "prompt_template" in f else cur_tmpl,
+    )
     return f"{len(mapping)} params, {len(fixed)} pinned, retries={retries or 'all'}"
 
 
@@ -8521,6 +8584,11 @@ def _cloud_update_apply(kind: str, cands: list, f: dict) -> None:
         _, retry_err = _int_field(retries, "retries", "try all backends")
         if retry_err:
             raise mod.INPUT_ERROR(retry_err)
+    guide_err = store.guide_length_error(str(f.get("guide", "") or ""),
+                                         str(f.get("prompt_template", "") or ""))
+    if guide_err:
+        raise getattr(mod, "INPUT_ERROR", arliai.ArliAIInput)(guide_err)
+    cur_guide, cur_tmpl = store.alias_guide(cands)
     for c in cands:
         # a fresh options dict per candidate — one shared object would let a later
         # in-place edit of one candidate rewrite the others
@@ -8529,6 +8597,11 @@ def _cloud_update_apply(kind: str, cands: list, f: dict) -> None:
         c["retries"] = retries
         if task:
             c["task"] = task
+    store.set_alias_guide(
+        cands,
+        str(f.get("guide") or "") if "guide" in f else cur_guide,
+        str(f.get("prompt_template") or "") if "prompt_template" in f else cur_tmpl,
+    )
 
 
 async def cloud_update(request: Request):
@@ -9217,6 +9290,8 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
         "<select ", '<select onchange="pgSwitch(this)" ', 1)
     sel_row = next((r for r in aliases if isinstance(r, dict) and r.get("id") == vals.get("model")), None)
     sel_price = _media_price_long((sel_row or {}).get("price")) if sel_row else ""
+    guide_text, tmpl_text = _playground_guide(str(vals.get("model") or ""), cand)
+    guide_html = _guide_block(guide_text, tmpl_text, _media_prompt_target(cand))
     # Provider filter: only when there is a choice (two or more backends offer models).
     provider_field = ""
     if providers and len(providers) > 1:
@@ -9234,12 +9309,68 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
                 row.get("billing_marker") or row.get("billing") is not None
                 or adapters.cloud_kind(row.get("candidate") or {}) == "venice"
                 for row in aliases if isinstance(row, dict)) else "")
+            + guide_html
             + backend_field
             + notice
             + rows
             + '<p class="hint">Uses <code>POST /v1/generations</code>; results update here. '
               'Catalog models need no alias. Reference uploads are kept for the next generation.</p></form>'
             + pg_switch_js + _PG_MODEL_JS + _PG_HIST_JS)
+
+
+def _playground_guide(model: str, cand: Optional[dict] = None) -> tuple[str, str]:
+    cands = None
+    if model and store.is_active():
+        try:
+            cands = store.get(model)
+        except Exception:
+            cands = None
+    return store.alias_guide(cands or ([cand] if cand else ()))
+
+
+def _media_prompt_target(cand: Optional[dict]) -> str:
+    if not cand:
+        return "p__prompt"
+    if adapters.cloud_kind(cand):
+        params, _, _ = adapters.public_fields(cand)
+        names = [p["name"] for p in params]
+        if "prompt" in names:
+            return "p__prompt"
+        if "text" in names:
+            return "p__text"
+        for n in names:
+            if "prompt" in n.lower() and "neg" not in n.lower():
+                return f"p__{n}"
+        return "p__prompt"
+    mapping = cand.get("mapping") or {}
+    if "prompt" in mapping:
+        return "p__prompt"
+    for p, m in mapping.items():
+        if ((m or {}).get("label") or "").strip().lower() == "prompt":
+            return f"p__{p}"
+    if "text" in mapping:
+        return "p__text"
+    for p, m in mapping.items():
+        if ((m or {}).get("label") or "").strip().lower() == "text":
+            return f"p__{p}"
+    for p, m in mapping.items():
+        lbl = ((m or {}).get("label") or p).lower()
+        if "prompt" in lbl and "neg" not in lbl:
+            return f"p__{p}"
+    return "p__prompt"
+
+
+def _guide_block(guide: str, prompt_template: str, target_field: str) -> str:
+    if not guide and not prompt_template:
+        return ""
+    details = (f'<details class="optblock"><summary>Anleitung</summary>'
+               f'<pre class="guide-pre" style="white-space:pre-wrap">{_esc(guide)}</pre></details>'
+               if guide else "")
+    btn = (f'<button type="button" class="btn secondary sm" '
+           f'data-prompt-template="{_esc(prompt_template)}" '
+           f'data-prompt-target="{_esc(target_field)}">Vorlage einfügen</button>'
+           if prompt_template else "")
+    return f'<div class="alias-guide" data-k="alias-guide">{details}{btn}</div>'
 
 
 def _playground_body(aliases: list, vals: dict, cand: Optional[dict], result_html: str,
@@ -9590,7 +9721,15 @@ _VOICEPLAY_JS = ("<script>function vpSending(f){"
                  "if(r)r.innerHTML=\"<h2>Result</h2><p class='muted'>\\u23f3 <b>Synthesizing\\u2026</b> · "
                  "routing + waiting for the backend (model load can take a while)</p>\";"
                  "var b=f.querySelector('button[type=submit]');if(b){b.disabled=true;b.textContent='Synthesizing\\u2026';}"
-                 "return true;}</script>")
+                 "return true;}"
+                 "function vpSwitch(el){var f=el.form;if(!f)return;"
+                 "var q='sub=voice',ks=['model','input','ref_text','language'];"
+                 "for(var i=0;i<ks.length;i++){var x=f.elements[ks[i]];"
+                 "if(x&&x.value!=='')q+='&'+ks[i]+'='+encodeURIComponent(x.value);}"
+                 "var vs=f.elements.voice_sel,"
+                 "v=(vs&&vs.value)?vs.value:(f.elements.voice?f.elements.voice.value:'');"
+                 "if(v!=='')q+='&voice='+encodeURIComponent(v);"
+                 "location.href='/ui/playground?'+q;}</script>")
 
 
 def _voice_models() -> list:
@@ -9635,9 +9774,15 @@ def _voiceplay_form(vals: dict) -> str:
         f'<option value="lib:{_esc(n)}"{" selected" if v("voice") == f"lib:{n}" else ""}>'
         f'📚 {_esc(n)}{"" if (e or {}).get("shipped") else " (not shipped!)"}</option>'
         for n, e in sorted(lib.items()))
+    v_model = v("model").strip()
+    v_guide, v_tmpl = _playground_guide(v_model, _generation_candidate(v_model) if v_model else None)
+    guide_html = _guide_block(v_guide, v_tmpl, "input")
+    model_inp = _dl_input("model", v("model"), "vpmodels", "TTS model id or alias").replace(
+        "<input ", '<input onchange="vpSwitch(this)" ', 1)
     return ('<form action="/ui/playground/voice" method="post" onsubmit="return vpSending(this)">'
             f'<div class="formbar"><h2>Voice</h2>{_btn("Synthesize", submit=True)}</div>'
-            + _field("model", _dl_input("model", v("model"), "vpmodels", "TTS model id or alias"))
+            + _field("model", model_inp)
+            + guide_html
             + _field("text", _textarea("input", v("input"), 5, "the text to speak"))
             + _field("voice (library)", f'<select name="voice_sel">{vopts}</select>')
             + _field("…or voice / path", _inp("voice", "" if v("voice").startswith("lib:") else v("voice"),

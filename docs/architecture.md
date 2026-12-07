@@ -1540,6 +1540,13 @@ although the same node's mapped field offered choices in Playground; only loader
 and mapped nodes were fetched and only model enums rendered as selects.
 `tests/test_pinned_widgets.py` guards per-backend non-loader discovery, zero/stale
 numeric selections, bounds/booleans and typed save/inheritance.
+Optional alias-wide authoring text (`guide` and `prompt_template`, `store.alias_guide` /
+`set_alias_guide`, ≤ `GUIDE_MAX_CHARS` = 20,000 chars each) is read from the first
+candidate carrying a non-empty value, written to every candidate on Save (blank pops the
+key; over-long answers 400 as typed), served by `GET /v1/generations/{alias}/schema`
+(with `"has_guide": true` on `/v1/models`) and shown as a closed `<details>` *Anleitung*
+plus a delegated `data-prompt-template` button (`_TPL_JS` in `_CONFIRM_JS`, no inline
+`<script>`) in Media and Voice Playgrounds (`tests/test_alias_guide.py`).
 A CLOUD alias has no workflow at all: `_cloud_editor(kind, …)` + `cloud_update`
 (POST `/ui/mapping/cloud-update`, which
 REPLACED the Meshy-only `/ui/mapping/meshy-update`) render the vendor's option block
@@ -3701,6 +3708,11 @@ Every test file also says this in its own docstring; this is the overview.
   skipping disabled and discovery-errored backends, treating widgetless classes in
   `_node_types` as known, keeping the unpolled-startup fallback, and aborting
   `ComfyUIAdapter.field_specs_for` after the first transport error.
+- `test_alias_guide.py`: `guide` / `prompt_template` first-non-empty candidate read and
+  omission in `GET /v1/generations/{alias}/schema` (+ `has_guide` in `/v1/models`),
+  all-candidate Save / blank key removal / extra-key preservation / 400 length refusal in
+  the alias editors, and escaped `<details>` + `data-prompt-template` button without any
+  added inline `<script>` in Media and Voice Playgrounds.
 
 
 `ls tests/test_*.py` is the count of record (seventy-eight files on 2026-10-03). There

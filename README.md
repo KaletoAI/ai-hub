@@ -2048,7 +2048,15 @@ ComfyUI's cache), so the first job after one frees.
   uploads that are not images. A ComfyUI alias lists its mapped mesh params there
   (`required: false`; the same input can also be named as a backend-side path in
   `params`), a Meshy or Tripo rigging alias lists
-  `{"name": "input_mesh_path", "required": true, "accept": ["glb"]}`. It is the
+  `{"name": "input_mesh_path", "required": true, "accept": ["glb"]}`. When configured on
+  the alias (in **Aliases › Media** or on the stored candidate dicts, up to 20,000
+  characters each), the schema also carries **`guide`** (free-form prompt/authoring
+  instructions) and **`prompt_template`** (a starter prompt template; the gateway never
+  rewrites prompts itself), and `GET /v1/models` (plus `GET /v1/models/{id}`) flags
+  guided generation aliases with `"has_guide": true`. In the **Media** and **Voice**
+  Playgrounds, `guide` appears as a collapsible *Anleitung* block under the model picker
+  and `prompt_template` adds a *Vorlage einfügen* button that fills the prompt/text
+  field. It is the
   machine-readable source of truth — a client builds a valid request from it without
   out-of-band docs. `{alias}` may be a catalog id with slashes
   (`/v1/generations/wiro/google/nano-banana/schema`); `/loras` takes the same ids.
@@ -3073,7 +3081,7 @@ The gateway therefore keeps a **voice reference library** (Playground → Voice)
 | Method | Path | Notes |
 |---|---|---|
 | `POST` | `/v1/generations` | run a generation alias (sync or `mode:"async"`); per-field reference images via `images: {param: base64\|URL}`, other file inputs (meshes) via `files: {param: base64\|URL}` |
-| `GET` | `/v1/generations/{alias}/schema` | alias self-description: `params`, `images`, `files` (mesh uploads), LoRA/fps info, `prompt_limit` |
+| `GET` | `/v1/generations/{alias}/schema` | alias self-description: `params`, `images`, `files` (mesh uploads), optional `guide` / `prompt_template`, LoRA/fps info, `prompt_limit` |
 | `GET` | `/v1/generations/{alias}/loras` | LoRAs valid for an alias (+ trigger words) |
 | `GET` | `/v1/generations/{alias}/loras/{name}` | One LoRA's trigger words + status |
 | `GET` | `/v1/jobs/{id}` | job status + results |

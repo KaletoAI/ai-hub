@@ -305,6 +305,60 @@ def delete(alias: str) -> None:
     _row_delete("gen_aliases", ("alias",), (alias,))
 
 
+GUIDE_MAX_CHARS = 20000
+
+
+def _clean_guide_text(val) -> str:
+    if not isinstance(val, str):
+        return ""
+    s = val.replace("\r\n", "\n").replace("\r", "\n")
+    return s if s.strip() else ""
+
+
+def guide_length_error(guide: str, prompt_template: str) -> str:
+    """Refusal reason when `guide` or `prompt_template` exceeds GUIDE_MAX_CHARS ("" = ok)."""
+    g = (guide or "").replace("\r\n", "\n").replace("\r", "\n")
+    t = (prompt_template or "").replace("\r\n", "\n").replace("\r", "\n")
+    if len(g) > GUIDE_MAX_CHARS:
+        return f"guide is too long ({len(g)} chars, max {GUIDE_MAX_CHARS})"
+    if len(t) > GUIDE_MAX_CHARS:
+        return f"prompt_template is too long ({len(t)} chars, max {GUIDE_MAX_CHARS})"
+    return ""
+
+
+def alias_guide(cands) -> tuple[str, str]:
+    """(guide, prompt_template) of a generation alias — each read from the first
+    candidate carrying a non-empty value (alias-wide, like workflow/mapping)."""
+    guide = ""
+    tmpl = ""
+    for c in cands or ():
+        if not isinstance(c, dict):
+            continue
+        if not guide:
+            guide = _clean_guide_text(c.get("guide"))[:GUIDE_MAX_CHARS]
+        if not tmpl:
+            tmpl = _clean_guide_text(c.get("prompt_template"))[:GUIDE_MAX_CHARS]
+        if guide and tmpl:
+            break
+    return guide, tmpl
+
+
+def set_alias_guide(cands: list, guide: str, prompt_template: str) -> None:
+    """Write `guide` and `prompt_template` onto every candidate of an alias; empty text
+    removes the key."""
+    g = _clean_guide_text(guide)
+    t = _clean_guide_text(prompt_template)
+    for c in cands:
+        if g:
+            c["guide"] = g
+        else:
+            c.pop("guide", None)
+        if t:
+            c["prompt_template"] = t
+        else:
+            c.pop("prompt_template", None)
+
+
 # ── Backends (UI-added, additive to config) ─────────────────────────────────────
 # api_key is stored encrypted (encrypt_secret) and decrypted on read, so callers
 # always see/store plaintext while the DB never holds it.
