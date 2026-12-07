@@ -3025,6 +3025,13 @@ dispatch. The backend needs `comfy_input_dir` for reference-file uploads. The Vo
 lists these aliases even when their backend is busy/offline and offers an optional
 model-specific language value (for example `German`, if that model expects it).
 
+The schema's `tts` block guesses `clone.required` (a zero-shot workflow without a preset
+voice but with a transcript field counts as reference-only). An optional candidate key
+`tts` corrects what the heuristics cannot know: `"clone_required": false` for a model that
+also speaks without a reference (OmniVoice), and `"instruct_attributes": {category: [values]}`
+for a style parameter with a fixed vocabulary. The latter appears as `tts.instruct_attributes`
+and as `tts.controls.style.attributes`, so a client can offer a selection instead of free text.
+
 ```json
 {"model":"ming-speech","input":"Guten Morgen.","voice":"lib:kai","params":{"language":"German","ref_text":"Transkript der Referenzaufnahme"}}
 ```

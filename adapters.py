@@ -3148,7 +3148,17 @@ def tts_schema(alias: str, cand: dict, params: list, files: list, *,
     style_p = pick_param(_TTS_STYLE_PARAMS, exclude=style_exclude)
     style_ctrl = {"param": style_p["name"]} if style_p is not None else None
 
-    return {
+    # Per-alias overrides (candidate key `tts`) where the heuristics cannot know the model:
+    # a zero-shot model that also speaks without a reference (OmniVoice), or a style
+    # parameter that only accepts a fixed attribute vocabulary.
+    overrides = cand.get("tts") if isinstance(cand.get("tts"), dict) else {}
+    if clone["supported"] and isinstance(overrides.get("clone_required"), bool):
+        clone["required"] = overrides["clone_required"]
+    instruct_attributes = _tts_instruct_attributes(overrides.get("instruct_attributes"))
+    if instruct_attributes is not None and style_ctrl is not None:
+        style_ctrl["attributes"] = instruct_attributes
+
+    block = {
         "task": "tts",
         "text_param": text_param,
         "language_param": language_param,
@@ -3164,6 +3174,24 @@ def tts_schema(alias: str, cand: dict, params: list, files: list, *,
         "preferred_mode": "sync",
         "output_format": _tts_output_format(cand, params, wf),
     }
+    if instruct_attributes is not None:
+        block["instruct_attributes"] = instruct_attributes
+    return block
+
+
+def _tts_instruct_attributes(raw) -> Optional[dict]:
+    """{category: [allowed value, ...]} from the candidate's `tts.instruct_attributes`;
+    None when absent or malformed (a wrong type must not break the schema)."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    out = {}
+    for cat, vals in raw.items():
+        if not isinstance(cat, str) or not isinstance(vals, list):
+            return None
+        if not all(isinstance(v, str) for v in vals):
+            return None
+        out[cat] = list(vals)
+    return out
 
 
 def slot_empty_bypass(m: dict) -> list:

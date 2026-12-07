@@ -1550,6 +1550,11 @@ key; over-long answers 400 as typed), served by `GET /v1/generations/{alias}/sch
 (with `"has_guide": true` on `/v1/models`) and shown as a closed `<details>` *Anleitung*
 plus a delegated `data-prompt-template` button (`_TPL_JS` in `_CONFIRM_JS`, no inline
 `<script>`) in Media and Voice Playgrounds (`tests/test_alias_guide.py`).
+`adapters.tts_schema` applies an optional candidate key `tts` after its heuristics:
+`clone_required` (bool, only when cloning is supported) overrides `clone.required`, and
+`instruct_attributes` (`{str: [str]}`, validated by `_tts_instruct_attributes`, malformed
+values ignored) is published top-level and on `controls.style`. Without the key the block is
+unchanged (`tests/test_tts_schema_overrides.py`).
 A CLOUD alias has no workflow at all: `_cloud_editor(kind, …)` + `cloud_update`
 (POST `/ui/mapping/cloud-update`, which
 REPLACED the Meshy-only `/ui/mapping/meshy-update`) render the vendor's option block
