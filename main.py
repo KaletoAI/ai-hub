@@ -5642,11 +5642,25 @@ async def gen_alias_lora(alias: str, name: str, request: Request,
     raise HTTPException(404, f"LoRA '{name}' is not valid for generation alias '{alias}'")
 
 
+# Total wall time the live /object_info/{cls} probes of ONE schema call may take: right
+# after a restart a dead box has no backend_error yet and costs a 5 s transport timeout,
+# and clients (Anima) give the whole schema GET 10 s. Unfinished probes are cancelled.
+_SCHEMA_LIVE_BUDGET_S = 6.0
+
+
+def _drain_probe(t: "asyncio.Task") -> None:
+    """Done-callback: fetch a probe task's exception so it is never 'never retrieved'."""
+    if not t.cancelled() and t.exception() is not None:
+        logger.debug(f"schema live probe failed ({type(t.exception()).__name__})")
+
+
 async def _schema_field_specs(cands: list, wf: dict, mapping: dict) -> dict:
     """Gather ComfyUI/RunPod `/object_info` field specs (`choices`, numeric bounds) for
     the mapped + downstream nodes of `wf` from cached adapter discovery, falling back to
     a targeted `/object_info/{cls}` lookup only on enabled ComfyUI candidates without a
-    discovery error (healthy first).
+    discovery error. Those probes run in PARALLEL under one total budget
+    (`_SCHEMA_LIVE_BUDGET_S`); unfinished ones are cancelled, failed ones ignored, and
+    results merge healthy-first (first hit per class wins).
 
     Classes present in any candidate's `_node_types` without a `_field_specs` entry have
     link-only inputs (no widgets) and are already known — treating them as missing caused
@@ -5688,8 +5702,16 @@ async def _schema_field_specs(cands: list, wf: dict, mapping: dict) -> dict:
     missing = classes - set(merged) - known_node_types
     if missing and live_ads:
         live_ads.sort(key=lambda pair: not pair[0])          # healthy backend first
-        for _, ad in live_ads:
-            fetched = await ad.field_specs_for(missing)
+        tasks = [asyncio.create_task(ad.field_specs_for(set(missing))) for _, ad in live_ads]
+        for t in tasks:
+            t.add_done_callback(_drain_probe)
+        _done, pending = await asyncio.wait(tasks, timeout=_SCHEMA_LIVE_BUDGET_S)
+        for t in pending:
+            t.cancel()
+        for (_, ad), t in zip(live_ads, tasks):
+            if not t.done() or t.cancelled() or t.exception() is not None:
+                continue
+            fetched = t.result() or {}
             nt = getattr(ad, "_node_types", None)
             for cls in list(missing):
                 if cls in fetched:

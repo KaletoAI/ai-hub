@@ -10,13 +10,18 @@ unerreichbaren Backends; Anima-Timeout 10 s):
   `/object_info/{cls}` with a 5 s timeout per class, turning one schema GET into a
   12–18 s stall (measured 2026-12-06) that exceeded Anima's 10 s timeout while still
   returning a normal-looking 200 payload.
+- Right after a restart a dead box has no `backend_error` yet; probed one after the
+  other, each cost a 5 s timeout. Live probes now run in parallel under
+  `main._SCHEMA_LIVE_BUDGET_S`.
 
 Run: venv/bin/python -m unittest tests.test_schema_field_specs_offline -v
 """
+import asyncio
 from contextlib import asynccontextmanager
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -143,6 +148,75 @@ class TestSchemaFieldSpecsOffline(unittest.IsolatedAsyncioTestCase):
             out = await main._schema_field_specs(cands, WF, MAPPING)
         self.assertEqual(out, {"NewNode": spec_new})
         self.assertEqual(ad.calls, [{"NewNode"}])
+
+
+class _SlowAdapter(_FakeAdapter):
+    def __init__(self, delay=0.0, exc=None, **kw):
+        super().__init__(**kw)
+        self.delay, self.exc = delay, exc
+
+    async def field_specs_for(self, classes: set) -> dict:
+        self.calls.append(set(classes))
+        await asyncio.sleep(self.delay)
+        if self.exc is not None:
+            raise self.exc
+        return dict(self._fetched)
+
+
+class TestSchemaLiveProbesParallel(unittest.IsolatedAsyncioTestCase):
+    """Right after a restart dead boxes have no backend_error yet: probed one after the
+    other they cost 5 s each and ran past the client's 10 s schema timeout. The probes
+    run in parallel under `_SCHEMA_LIVE_BUDGET_S`, a failing one is ignored, and the
+    healthy backend's answer still wins."""
+
+    _patch_state = TestSchemaFieldSpecsOffline._patch_state
+
+    def _two(self, ad_a, ad_b, healthy=None):
+        ba = {"name": "gpu-a", "type": "comfyui", "url": "http://a:8188", "enabled": True}
+        bb = {"name": "gpu-b", "type": "comfyui", "url": "http://b:8188", "enabled": True}
+        ia, ib = main.backend_id(ba), main.backend_id(bb)
+        h = {ia: healthy == "a", ib: healthy == "b"}
+        cands = [{"backend": "gpu-a"}, {"backend": "gpu-b"}]
+        return cands, self._patch_state([ba, bb], {ia: ad_a, ib: ad_b}, healthy=h,
+                                        classes={"NewNode"})
+
+    async def test_slow_probe_is_cut_at_budget(self):
+        spec = {"v": {"choices": ["x"]}}
+        fast = _SlowAdapter(fetched={"NewNode": spec})
+        slow = _SlowAdapter(delay=5.0, fetched={"NewNode": {"v": {"choices": ["slow"]}}})
+        cands, ps = self._two(slow, fast)
+        t0 = time.monotonic()
+        with patch.object(main, "_SCHEMA_LIVE_BUDGET_S", 0.2), ps[0], ps[1], ps[2], ps[3], ps[4], ps[5]:
+            out = await main._schema_field_specs(cands, WF, MAPPING)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(out, {"NewNode": spec})
+
+    async def test_probes_run_in_parallel(self):
+        a = _SlowAdapter(delay=0.5, fetched={"NewNode": {"v": {}}})
+        b = _SlowAdapter(delay=0.5)
+        cands, ps = self._two(a, b)
+        t0 = time.monotonic()
+        with ps[0], ps[1], ps[2], ps[3], ps[4], ps[5]:
+            await main._schema_field_specs(cands, WF, MAPPING)
+        self.assertLess(time.monotonic() - t0, 0.9)          # one after the other: 1.0 s
+        self.assertEqual((len(a.calls), len(b.calls)), (1, 1))
+
+    async def test_failing_probe_is_ignored(self):
+        spec = {"v": {"choices": ["ok"]}}
+        bad = _SlowAdapter(exc=RuntimeError("boom"))
+        good = _SlowAdapter(fetched={"NewNode": spec})
+        cands, ps = self._two(bad, good)
+        with ps[0], ps[1], ps[2], ps[3], ps[4], ps[5]:
+            out = await main._schema_field_specs(cands, WF, MAPPING)
+        self.assertEqual(out, {"NewNode": spec})
+
+    async def test_healthy_backend_wins(self):
+        a = _SlowAdapter(fetched={"NewNode": {"v": {"choices": ["from-a"]}}})
+        b = _SlowAdapter(fetched={"NewNode": {"v": {"choices": ["from-b"]}}})
+        cands, ps = self._two(a, b, healthy="b")
+        with ps[0], ps[1], ps[2], ps[3], ps[4], ps[5]:
+            out = await main._schema_field_specs(cands, WF, MAPPING)
+        self.assertEqual(out["NewNode"]["v"]["choices"], ["from-b"])
 
 
 class TestComfyFieldSpecsForAbort(unittest.IsolatedAsyncioTestCase):

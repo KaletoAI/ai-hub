@@ -611,7 +611,10 @@ for TTS aliases (and cloud TTS models). Live `/object_info/{cls}` fallbacks in
 treat classes already in any candidate's `_node_types` (link-only nodes without widgets)
 as known, and `ComfyUIAdapter.field_specs_for` aborts after the first
 `httpx.TransportError` instead of spending a 5 s timeout per class on a dead host
-(measured 2026-12-06: 12–18 s per schema call; `test_schema_field_specs_offline.py`). `/v1/models` and `/v1/models/{id}` carry
+(measured 2026-12-06: 12–18 s per schema call; `test_schema_field_specs_offline.py`).
+The live probes run in parallel across backends under one total budget
+(`_SCHEMA_LIVE_BUDGET_S`, 6 s; unfinished probes are cancelled): right after a restart a
+dead box has no `backend_error` yet and costs a full transport timeout. `/v1/models` and `/v1/models/{id}` carry
 optional `"task"` (`tts|music|stt|sfx` via `model_kinds.audio_task`) and `"local"`
 (`true` for LAN ComfyUI/local backends, `false` for cloud/paid/managed hosts), so
 music generators like `ACE-Step-1.5-XL` stored under legacy `text2audio` classify as
@@ -3707,7 +3710,8 @@ Every test file also says this in its own docstring; this is the overview.
 - `test_schema_field_specs_offline.py`: schema `/object_info/{cls}` live fallback
   skipping disabled and discovery-errored backends, treating widgetless classes in
   `_node_types` as known, keeping the unpolled-startup fallback, and aborting
-  `ComfyUIAdapter.field_specs_for` after the first transport error.
+  `ComfyUIAdapter.field_specs_for` after the first transport error; parallel probes
+  under a total budget, a failing probe ignored, healthy backend first.
 - `test_alias_guide.py`: `guide` / `prompt_template` first-non-empty candidate read and
   omission in `GET /v1/generations/{alias}/schema` (+ `has_guide` in `/v1/models`),
   all-candidate Save / blank key removal / extra-key preservation / 400 length refusal in
