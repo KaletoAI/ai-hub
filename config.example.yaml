@@ -539,6 +539,8 @@ virtual_models:
 #   default_ttl_s: 86400         # how long a result stays retrievable (24h)
 #   max_ttl_s: 604800            # cap on a client's own `ttl_s` (7 days; hot-reloaded)
 #   prune_interval_s: 3600       # how often expired jobs are swept
+#   history_days: 365            # job history (prompt, params, hashes, 256 px thumbnail) is
+#                                # kept this long after the job itself is pruned (0 = forever)
 #   store_path: store.db         # writable generation-alias store (UI source of truth)
 
 # Management console: a server-rendered UI mounted at /ui on the main port. Manage

@@ -12602,6 +12602,9 @@ _SRV_RESTART = [
     ("jobs_blob_dir", "text", "blob dir", ""),
     ("jobs_default_ttl_s", "int", "default TTL", "hours — how long a generation job + its images are kept before deletion"),
     ("jobs_prune_interval_s", "int", "prune interval", "minutes — how often expired jobs are purged"),
+    ("jobs_history_days", "int", "history days",
+     "metadata of finished jobs (prompt, parameters, hashes, thumbnail) is kept this many "
+     "days — independent of the TTL above (blank = 365; 0 = keep forever)"),
 ]
 _SRV_RESTART_KEYS = [k for k, kind, *_ in _SRV_RESTART if kind]
 # These settings are stored (and used) in SECONDS but shown/edited in a friendlier unit.

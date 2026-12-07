@@ -1365,7 +1365,8 @@ async def lifespan(app: FastAPI):
     if image_models or jobs_cfg.get("enabled") or any(_is_gen(b) for b in backends):
         jobs.init(jobs_cfg.get("db_path", "jobs.db"),
                   jobs_cfg.get("blob_dir", "jobs"),
-                  jobs_cfg.get("default_ttl_s", 86400))
+                  jobs_cfg.get("default_ttl_s", 86400),
+                  history_days=jobs_cfg.get("history_days", jobs.HISTORY_DAYS_DEFAULT))
         jobs_prune_task = asyncio.create_task(jobs.prune_loop(jobs_cfg.get("prune_interval_s", 3600)))
         _bg(_cancel_orphaned_runpod(jobs.last_orphans()))
         # Seed the media speeds from the job store's LAST runs so a restart does not
@@ -1431,6 +1432,7 @@ async def lifespan(app: FastAPI):
         jobs_blob_dir=jobs_cfg.get("blob_dir", "jobs"),
         jobs_default_ttl_s=jobs_cfg.get("default_ttl_s", 86400),
         jobs_prune_interval_s=jobs_cfg.get("prune_interval_s", 3600),
+        jobs_history_days=jobs_cfg.get("history_days", jobs.HISTORY_DAYS_DEFAULT),
     )
 
     yield
@@ -4174,7 +4176,9 @@ async def _job_view(job_id: str, request: Request) -> dict:
     view = {
         "job_id": job_id, "status": job["status"], "task": job["task"],
         "alias": job["alias"], "backend": job["backend"], "error": job["error"],
-        "meta": job["meta"],
+        # `pins` (the admin-pinned VALUES, job history) stays out of the client view:
+        # pins are the alias's private setup (hidden style prompts, model files).
+        "meta": {k: v for k, v in (job["meta"] or {}).items() if k != "pins"},
     }
     if job["task"] == "chat":                           # parked chat → inline completion JSON
         view["completion"] = job["results"][0] if job["results"] else None
@@ -6639,7 +6643,8 @@ def _activate_generation_jobs() -> None:
         return
     jobs.init(_jobs_startup_cfg.get("db_path", "jobs.db"),
               _jobs_startup_cfg.get("blob_dir", "jobs"),
-              _jobs_startup_cfg.get("default_ttl_s", 86400))
+              _jobs_startup_cfg.get("default_ttl_s", 86400),
+              history_days=_jobs_startup_cfg.get("history_days", jobs.HISTORY_DAYS_DEFAULT))
     _bg(jobs.prune_loop(_jobs_startup_cfg.get("prune_interval_s", 3600)))
 
 
@@ -10239,7 +10244,8 @@ def apply_server_settings() -> None:
             stats_cfg[ckey] = s[skey]
     for skey, ckey in (("jobs_enabled", "enabled"), ("jobs_db_path", "db_path"),
                        ("jobs_blob_dir", "blob_dir"), ("jobs_default_ttl_s", "default_ttl_s"),
-                       ("jobs_prune_interval_s", "prune_interval_s")):
+                       ("jobs_prune_interval_s", "prune_interval_s"),
+                       ("jobs_history_days", "history_days")):
         if skey in s:
             jobs_cfg[ckey] = s[skey]
     if s:
@@ -10281,6 +10287,7 @@ def server_info() -> dict:
             "jobs_blob_dir": jobs_cfg.get("blob_dir", "jobs"),
             "jobs_default_ttl_s": jobs_cfg.get("default_ttl_s", 86400),
             "jobs_prune_interval_s": jobs_cfg.get("prune_interval_s", 3600),
+            "jobs_history_days": jobs_cfg.get("history_days", jobs.HISTORY_DAYS_DEFAULT),
         },
         "runtime": dict(_server_runtime),     # restart-only state in effect now
     }

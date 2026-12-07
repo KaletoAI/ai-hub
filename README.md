@@ -1985,7 +1985,12 @@ Every generation is a **job**: SQLite metadata + on-disk artifacts under
 through the API and the console), lifecycle `queued → running → done|failed`,
 retrievable by id until its TTL (default 24 h), then pruned. The job also keeps
 its **inputs** (prompt, params, reference images) so it stays inspectable in the
-**Media Jobs** tab. A running job can be cancelled (`POST /v1/jobs/{id}/cancel` or the ✕ button),
+**Media Jobs** tab. A finished media job also leaves a compact **history** row that
+outlives the TTL by far: `jobs.history_days` (default 365, 0 = forever; Server →
+Restart → *history days*) keeps its prompt and parameters, seed, LoRAs, pinned values,
+`workflow_sha` / `pins_sha`, error and attempts, the sha256 + size of every input and
+output, and a 256 px WebP thumbnail of the first image result — no artifacts. Prompts are
+user content: they are kept as long as `history_days` says, not as long as the TTL. A running job can be cancelled (`POST /v1/jobs/{id}/cancel` or the ✕ button),
 which interrupts the ComfyUI prompt to free the GPU. On a restart, any job left
 `running`/`queued` is reconciled to `failed`. An admin can **hand over** a finished
 media job to a user (job page → *Hand over to* → user): the job's owner becomes that

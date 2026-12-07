@@ -373,6 +373,44 @@ probes `device_vram_total` best-effort via `/system_stats` at the end of `discov
 each backend's total VRAM (amber > 90 %, red > 100 %) and labels `+ Add backend…`
 options with `— X GB VRAM` when known. Pinned in `test_run_profile.py`,
 `test_node_profile.py` (`HwSamples`) and `test_comfy_discover.py`.
+**Job history** (`jobs.job_history` + `job_history_thumb`): the TTL prune (prod 48 h)
+took the prompt, seed, parameters, error and output hashes with the job row. Every
+finished MEDIA job (not `chat`/`response`, never a live row) now leaves one compact
+row, written by the terminal writers themselves over their own connection —
+`_mark_done` (first terminal write only, `rowcount == 1`), `fail`, `reconcile_orphans`
+— and refreshed by `merge_meta` (late cloud trace on a cancelled row) and `hand_over`
+(owner follows). `_record_history` reads the `jobs` row, never writes it
+(`finished` = `updated`), does no file I/O and no Pillow (some callers are sync on the
+loop or in a CancelledError handler), and is wrapped so a history failure never breaks
+the terminal write. `_history_summary` is pure: every meta key is kept (new keys come
+along) except `node_times` → `run` (total/wait + scalar `hw`; per-node times stay in
+run_profile); `inputs` is never capped as a whole (only a single string > 64 KB),
+every other value > 8 KB JSON becomes `{_truncated, head}` (the summary's own keys
+`run`/`outputs`/`result_count` win over a meta key of that name); `input_images` keep
+n/slot/mime/bytes/sha256, `outputs` n/mime/kind/name/sha256/bytes (`complete` now
+writes `bytes` into the result manifest). Failed jobs carry only inputs, error,
+attempts and the cloud trace (no seed/hash — the build summary never reaches a failed
+row). The thumbnail (≤ 256 px WebP of the first IMAGE result; none for video/audio, a
+3D job's first image may be a texture) is made in `complete` OUTSIDE the transaction
+and lives in its own table, so summary upserts never touch it. `init` backfills an
+empty history from finished media rows WITHOUT thumbnails (init runs on the loop);
+`prune_once` runs `_history_backstop` before each `_delete` (row if missing,
+thumbnail from the result file if missing). `prune_once`/`_delete` never delete
+history; `history_prune_once` (each prune tick) drops rows older than
+`jobs.history_days` (default 365, 0 = forever; a blank Server-tab value "" falls back
+to 365 in `init`). Readers `history_get`/`history_thumb` check NO owner (the caller
+applies the visibility rule), `history_recent(owner=None)` is the admin view,
+`history_recent(before_id=)` pages by a (finished, rowid) keyset (a restart stamps many
+rows with one second), `history_delete` removes a row early and leaves a
+`history_deleted` tombstone in a still-living job's meta, so merge_meta, hand_over, a
+backfill or the prune backstop never bring it back. `history_days` is bounded
+(non-finite → 365, negative → 0, cap 36500) so the cutoff stays a valid SQLite int. The build summary carries `workflow_sha`
+(template + explicit mapping, hashed before any injection — alias-wide stable across
+seeds/prompts/job ids) and `pins_sha` (raw `fixed` + backend `bypass`, before image
+sentinels become upload names — per backend), plus `pins` (the applied pin values),
+via `adapters._stable_sha` (never raises). `pins` is stripped from the client job view
+(`main._job_view`): pins are the alias's private setup. `_mark_done` serializes meta with
+`default=str` so an odd value can never leave a job `running`. Pinned in `test_job_history.py`.
 `suggest_mapping()` is only an auto-detect pre-fill. ComfyUI `/prompt`
 rejections are translated to readable per-node errors (node title, class,
 field, offending request param) via `_comfy_prompt_error`; raw body stays the
@@ -4315,4 +4353,12 @@ pruned job rows used to erase an alias's timing profile and VRAM measurements �
 survival across `prune_once`, per-(alias, backend) trim to 10, startup backfill, curve
 compaction, terminal/failed/no-`node_times` exclusion, alias rename/delete propagation,
 and `admin._backends_section` VRAM columns, warning colours and option labels).
+`test_job_history.py` (the job history outliving the TTL prune: row + thumbnail
+written at completion and surviving `prune_once`, first terminal write wins, merge_meta/
+hand_over refresh without touching thumbnail or `updated`, blank `history_days`,
+uncapped prompts, `history_days` retention and 0 = forever, summary shape, broken
+images, row-only backfill + prune backstop thumbnail, restart orphans, no live/chat/
+response rows, delete/recent filters, the delete tombstone, same-second keyset paging,
+bounded `history_days`, and `workflow_sha`/`pins_sha` stability over the real
+`_build_prompt`); `test_gen_backend_for.py` also pins `pins` out of the client job view.
 Run them all with `python -m unittest discover -s tests -t .` (no runner dependency).

@@ -3408,6 +3408,18 @@ def random_seed() -> int:
     return random.randint(0, RANDOM_SEED_MAX)
 
 
+def _stable_sha(obj) -> Optional[str]:
+    """First 16 hex chars of sha256 over canonical JSON of `obj` — a stable identity
+    for a workflow template or a pin set (job history: `workflow_sha` / `pins_sha`).
+    None on any failure: a hash is a fact for later comparison, never a reason to fail
+    a run."""
+    try:
+        raw = json.dumps(obj, sort_keys=True, default=str, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    except Exception:
+        return None
+
+
 def _apply_fixed(wf: dict, fixed: list) -> dict:
     """Apply admin-pinned constant bindings: each `{node, field, value}` sets
     `workflow[node].inputs[field] = value` (type-coerced to the field's current
@@ -4468,6 +4480,13 @@ class ComfyUIAdapter(BackendAdapter):
         I/O goes through `io` — so a RunPod candidate builds exactly what a local
         ComfyUI candidate builds (tests/test_gen_build.py)."""
         wf = self._workflow_for(req)
+        # Identities for the job history, hashed BEFORE anything is injected: the
+        # template + explicit mapping is the alias's workflow (an empty mapping means
+        # suggest_mapping(wf), a pure function of the template, so the template covers
+        # it); the RAW pins + backend bypass (before image sentinels become per-job
+        # upload names) are per backend. Request-dependent slot bypasses stay out.
+        workflow_sha = _stable_sha({"workflow": wf, "mapping": req.node_mapping or None})
+        pins_sha = _stable_sha({"fixed": req.fixed or [], "bypass": req.bypass or []})
         # Every input file this job uploads lives under ONE job-unique prefix, and the
         # names it actually wrote are collected in `uploaded` for the post-success
         # cleanup. No two jobs ever address the same input file (see upload_slot_name).
@@ -4630,6 +4649,8 @@ class ComfyUIAdapter(BackendAdapter):
         summary = {"applied": sorted(applied.keys()),
                    "seed": values.get(seed_param) if seed_param else None,
                    "fixed": sorted(fixed_applied.keys()),
+                   "pins": fixed_applied,
+                   "workflow_sha": workflow_sha, "pins_sha": pins_sha,
                    **({"random": drawn} if drawn else {}),
                    "loras": [f"{n}.{f}={v}" for n, f, v in lora_placed],
                    "images": sorted(img_applied), "autofilled_images": autofilled,

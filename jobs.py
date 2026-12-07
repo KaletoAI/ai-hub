@@ -16,8 +16,10 @@ job-ownership checks slot in without a migration.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -33,7 +35,19 @@ _DB_PATH = "jobs.db"
 _BLOB_DIR = "jobs"
 _DEFAULT_TTL = 86400
 PROFILE_KEEP = 10
+HISTORY_DAYS_DEFAULT = 365
+_HISTORY_DAYS_MAX = 36500.0
+_HISTORY_DAYS: float = HISTORY_DAYS_DEFAULT
 _active = False
+
+# Job history (see docs/architecture.md, "Job history"): one compact row per finished
+# MEDIA job that outlives the job's TTL by `history_days`. Values that are not the
+# request itself are capped so one odd meta key cannot bloat a year of rows.
+_HIST_VALUE_MAX = 8192          # JSON chars of one top-level summary value
+_HIST_INPUT_STR_MAX = 65536     # chars of one string inside `inputs` (prompt, TTS text)
+_THUMB_PX = 256
+_THUMB_SRC_MAX = 64 * 1024 * 1024
+_THUMB_PIXELS_MAX = 64_000_000  # decoded size: a 170 MP PNG would take ~700 MB to convert
 
 _EXT_BY_MIME = {
     "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp",
@@ -42,9 +56,27 @@ _EXT_BY_MIME = {
 }
 
 
-def init(db_path: str = "jobs.db", blob_dir: str = "jobs", default_ttl_s: int = 86400) -> None:
-    global _DB_PATH, _BLOB_DIR, _DEFAULT_TTL, _active
+def _history_days(v) -> float:
+    """`history_days` as a float; None, "" (a cleared Server-tab field) or junk → the
+    default. Never raises — a bad setting must not break the start."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return float(HISTORY_DAYS_DEFAULT)
+    try:
+        d = float(v)
+    except (TypeError, ValueError):
+        d = float("nan")
+    if not math.isfinite(d):
+        logger.warning(f"jobs: invalid history_days {v!r} — using {HISTORY_DAYS_DEFAULT}")
+        return float(HISTORY_DAYS_DEFAULT)
+    # negative = keep forever like 0; capped so the cutoff stays a sane SQLite integer
+    return min(max(d, 0.0), _HISTORY_DAYS_MAX)
+
+
+def init(db_path: str = "jobs.db", blob_dir: str = "jobs", default_ttl_s: int = 86400,
+         history_days=HISTORY_DAYS_DEFAULT) -> None:
+    global _DB_PATH, _BLOB_DIR, _DEFAULT_TTL, _active, _HISTORY_DAYS
     _DB_PATH, _BLOB_DIR, _DEFAULT_TTL, _active = db_path, blob_dir, default_ttl_s, True
+    _HISTORY_DAYS = _history_days(history_days)
     os.makedirs(_BLOB_DIR, exist_ok=True)
     with _conn() as c:
         c.execute("PRAGMA journal_mode=WAL")   # persistent DB property — set once here
@@ -90,6 +122,36 @@ def init(db_path: str = "jobs.db", blob_dir: str = "jobs", default_ttl_s: int = 
         """)
         c.execute("CREATE INDEX IF NOT EXISTS run_profile_ab ON run_profile(alias, backend, finished)")
         backfilled = _backfill_run_profile(c)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS job_history (
+                job_id       TEXT PRIMARY KEY,
+                created      INTEGER NOT NULL,
+                started      INTEGER,
+                finished     INTEGER NOT NULL,
+                status       TEXT NOT NULL,
+                task         TEXT,
+                alias        TEXT,
+                backend      TEXT,
+                owner        TEXT,
+                error        TEXT,
+                summary_json TEXT NOT NULL
+            )
+        """)
+        # The thumbnail lives in its OWN table: summary upserts (fail, merge_meta,
+        # hand_over) never touch it, and history rows stay narrow for list scans.
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS job_history_thumb (
+                job_id TEXT PRIMARY KEY,
+                mime   TEXT NOT NULL,
+                data   BLOB NOT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS job_history_finished ON job_history(finished)")
+        c.execute("CREATE INDEX IF NOT EXISTS job_history_alias ON job_history(alias, finished)")
+        c.execute("CREATE INDEX IF NOT EXISTS job_history_owner ON job_history(owner, finished)")
+        hist_backfilled = _backfill_history(c)
+    if hist_backfilled:
+        logger.info(f"jobs: backfilled {hist_backfilled} job_history row(s) from finished jobs")
     logger.info(f"jobs: store at {_DB_PATH}, blobs in {_BLOB_DIR}/ (default ttl {_DEFAULT_TTL}s)")
     if backfilled:
         logger.info(f"jobs: backfilled {backfilled} run_profile record(s) from done jobs")
@@ -157,6 +219,285 @@ def _backfill_run_profile(c) -> int:
     for alias, backend in pairs:
         _trim_profile(c, alias, backend)
     return c.execute("SELECT COUNT(*) FROM run_profile").fetchone()[0] if pairs else 0
+
+
+# ── Job history ───────────────────────────────────────────────────────────────────
+# `prune_once` deletes a job row + its files after the TTL (prod: 48 h), which used to
+# take the prompt, seed, parameters, LoRAs, error, failover facts and the output hashes
+# with it. `job_history` keeps one compact row per finished MEDIA job for
+# `history_days` (0 = forever) and is NEVER touched by `prune_once`/`_delete`.
+
+def _cap_json(value, limit: int, head: int):
+    """`value` unchanged when its JSON fits in `limit` chars, else a marker with the
+    original length and the head of the JSON text."""
+    try:
+        raw = json.dumps(value, default=str)
+    except Exception:
+        raw = str(value)
+    if len(raw) <= limit:
+        return value
+    return {"_truncated": len(raw), "head": raw[:head]}
+
+
+def _cap_inputs(inputs):
+    """The request itself is what makes a run reproducible, so `inputs` is never
+    capped as a whole — only a single huge string inside it (a pasted document)."""
+    if isinstance(inputs, dict):
+        return {k: _cap_inputs(v) for k, v in inputs.items()}
+    if isinstance(inputs, list):
+        return [_cap_inputs(v) for v in inputs]
+    if isinstance(inputs, str) and len(inputs) > _HIST_INPUT_STR_MAX:
+        return {"_truncated": len(inputs), "head": inputs[:4000]}
+    return inputs
+
+
+def _history_summary(meta: dict, results: list) -> dict:
+    """The history summary of a finished job — PURE (no file I/O, no Pillow).
+
+    Every meta key is kept (so a key added later is kept too) except `node_times`,
+    which becomes `run` (total/wait seconds + the scalar `hw` values; per-node times
+    and curves stay in run_profile). Input images keep their identity, not their
+    on-disk name; outputs are the result manifest minus file names."""
+    meta = meta if isinstance(meta, dict) else {}
+    out: dict = {}
+    for k, v in meta.items():
+        if k == "history_deleted":
+            continue
+        if k == "node_times":
+            if isinstance(v, dict):
+                run = {x: v[x] for x in ("total_s", "wait_s") if x in v}
+                hw = v.get("hw")
+                if isinstance(hw, dict):
+                    run.update({hk: hv for hk, hv in hw.items()
+                                if not isinstance(hv, (list, dict))})
+                if run:
+                    out["run"] = run
+            continue
+        if k == "inputs":
+            out[k] = _cap_inputs(v)
+            continue
+        if k == "input_images" and isinstance(v, list):
+            v = [{x: e[x] for x in ("n", "slot", "mime", "bytes", "sha256") if x in e}
+                 for e in v if isinstance(e, dict)]
+        out[k] = _cap_json(v, _HIST_VALUE_MAX, 2000)
+    results = results if isinstance(results, list) else []
+    out["outputs"] = [{x: r[x] for x in ("n", "mime", "kind", "name", "sha256", "bytes") if x in r}
+                      for r in results if isinstance(r, dict) and r.get("sha256")]
+    out["result_count"] = len(results)
+    return out
+
+
+def _record_history(c, job_id: str) -> bool:
+    """Upsert the history row of a FINISHED media job from its `jobs` row, over the
+    caller's connection. A no-op (False) for a missing, live or chat/response row.
+    Never touches the thumbnail table and never writes `jobs` — `finished` is the
+    row's `updated`, which only the terminal writers stamp. No file I/O, no Pillow:
+    this runs inside fail()/merge_meta(), some of them sync on the event loop."""
+    row = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if row is None or row["status"] in ("queued", "running") or row["task"] in _NON_MEDIA_TASKS:
+        return False
+    try:
+        meta = json.loads(row["meta_json"] or "{}")
+    except Exception:
+        meta = {}
+    if isinstance(meta, dict) and meta.get("history_deleted"):
+        return False                            # tombstone: history_delete() was asked
+    try:
+        results = json.loads(row["results_json"] or "[]")
+    except Exception:
+        results = []
+    summary = json.dumps(_history_summary(meta, results), default=str)
+    c.execute(
+        "INSERT INTO job_history (job_id, created, started, finished, status, task, alias, "
+        "backend, owner, error, summary_json) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(job_id) DO UPDATE SET created=excluded.created, started=excluded.started, "
+        "finished=excluded.finished, status=excluded.status, task=excluded.task, "
+        "alias=excluded.alias, backend=excluded.backend, owner=excluded.owner, "
+        "error=excluded.error, summary_json=excluded.summary_json",
+        (job_id, row["created"], row["started"], int(row["updated"] or row["created"]),
+         row["status"], row["task"], row["alias"], row["backend"], row["owner"],
+         row["error"], summary))
+    return True
+
+
+def _record_history_safe(c, job_id: str) -> None:
+    """_record_history that can never break the caller's terminal write."""
+    try:
+        _record_history(c, job_id)
+    except Exception as e:
+        logger.warning(f"jobs: failed to write job_history for job {job_id}: {e}")
+
+
+def _store_thumb(c, job_id: str, thumb: Optional[tuple]) -> None:
+    if thumb:
+        c.execute("INSERT OR REPLACE INTO job_history_thumb (job_id, mime, data) VALUES (?,?,?)",
+                  (job_id, thumb[1], thumb[0]))
+
+
+def _make_thumb(data: bytes, mime: str) -> Optional[tuple]:
+    """(webp bytes, "image/webp") — at most 256 px, first frame of an animation — or
+    None for a non-image, a broken image, a huge source or a missing Pillow. Never
+    raises: a missing preview must never cost a job its result."""
+    if not data or not (mime or "").startswith("image/") or len(data) > _THUMB_SRC_MAX:
+        return None
+    try:
+        from PIL import Image                      # lazy: jobs.py stays stdlib at import
+        with Image.open(io.BytesIO(data)) as im:
+            if im.size[0] * im.size[1] > _THUMB_PIXELS_MAX:
+                return None
+            im.draft("RGB", (_THUMB_PX, _THUMB_PX))    # JPEG: decode scaled down; else no-op
+            im.seek(0)
+            frame = im.convert("RGBA" if ("A" in im.getbands() or "transparency" in im.info)
+                               else "RGB")
+        frame.thumbnail((_THUMB_PX, _THUMB_PX))
+        buf = io.BytesIO()
+        frame.save(buf, format="WEBP", quality=70)
+        return buf.getvalue(), "image/webp"
+    except Exception as e:
+        logger.debug(f"jobs: no thumbnail ({mime}): {e}")
+        return None
+
+
+def _thumb_from_files(job_id: str, results: list) -> Optional[tuple]:
+    """Thumbnail from the first usable image result still on disk (prune backstop) —
+    tries every image like complete() does."""
+    for r in results or []:
+        if isinstance(r, dict) and (r.get("mime") or "").startswith("image/") and r.get("filename"):
+            path = os.path.join(_BLOB_DIR, job_id, os.path.basename(r["filename"]))
+            try:
+                if os.path.getsize(path) > _THUMB_SRC_MAX:
+                    continue
+                with open(path, "rb") as f:
+                    thumb = _make_thumb(f.read(), r["mime"])
+            except OSError:
+                continue
+            if thumb:
+                return thumb
+    return None
+
+
+def _backfill_history(c) -> int:
+    """Populate an empty `job_history` once from the finished media jobs still in
+    `jobs` — rows only: init() runs on the event loop, so no Pillow and no file
+    reads here. Their thumbnails are taken by the prune backstop before the files go."""
+    if c.execute("SELECT 1 FROM job_history LIMIT 1").fetchone() is not None:
+        return 0
+    ids = [r[0] for r in c.execute(
+        f"SELECT id FROM jobs WHERE status NOT IN ('queued','running') AND task NOT IN "
+        f"({','.join('?' * len(_NON_MEDIA_TASKS))})", _NON_MEDIA_TASKS).fetchall()]
+    n = 0
+    for jid in ids:
+        try:
+            n += 1 if _record_history(c, jid) else 0
+        except Exception as e:
+            logger.warning(f"jobs: job_history backfill skipped job {jid}: {e}")
+    return n
+
+
+def _history_row(r) -> dict:
+    d = dict(r)
+    try:
+        d["summary"] = json.loads(d.pop("summary_json") or "{}")
+    except Exception:
+        d["summary"] = {}
+    d["has_thumb"] = bool(d.pop("has_thumb", 0))
+    return d
+
+
+_HIST_COLS = ("h.job_id, h.created, h.started, h.finished, h.status, h.task, h.alias, "
+              "h.backend, h.owner, h.error, h.summary_json, "
+              "EXISTS(SELECT 1 FROM job_history_thumb t WHERE t.job_id = h.job_id) AS has_thumb")
+
+
+def history_get(job_id: str) -> Optional[dict]:
+    """One history row (`summary` parsed, `has_thumb`), or None. Checks NO owner —
+    the caller applies the visibility rule (own + default/NULL, see prefix_ids)."""
+    if not _active:
+        return None
+    try:
+        with _conn() as c:
+            r = c.execute(f"SELECT {_HIST_COLS} FROM job_history h WHERE h.job_id=?",
+                          (job_id,)).fetchone()
+    except Exception as e:
+        logger.warning(f"jobs: history_get failed: {e}")
+        return None
+    return _history_row(r) if r else None
+
+
+def history_thumb(job_id: str) -> Optional[tuple]:
+    """(bytes, mime) of a job's history thumbnail, or None. Checks NO owner."""
+    if not _active:
+        return None
+    try:
+        with _conn() as c:
+            r = c.execute("SELECT data, mime FROM job_history_thumb WHERE job_id=?",
+                          (job_id,)).fetchone()
+    except Exception as e:
+        logger.warning(f"jobs: history_thumb failed: {e}")
+        return None
+    return (bytes(r[0]), r[1]) if r else None
+
+
+def history_recent(limit: int = 50, owner: Optional[str] = None, alias: Optional[str] = None,
+                   before_id: Optional[str] = None) -> list:
+    """History rows, newest `finished` first. `owner=None` is the ADMIN view (all
+    owners); a given owner filters exactly. `before_id` pages: rows strictly after that
+    job in the (finished, rowid) order — a keyset, so rows sharing one second (a restart's
+    reconcile stamps them all alike) are never skipped. An unknown `before_id` → []."""
+    if not _active:
+        return []
+    sql, args = f"SELECT {_HIST_COLS} FROM job_history h WHERE 1=1", []
+    if owner is not None:
+        sql += " AND h.owner=?"
+        args.append(owner)
+    if alias is not None:
+        sql += " AND h.alias=?"
+        args.append(alias)
+    if before_id is not None:
+        sql += (" AND (h.finished, h.rowid) < (SELECT finished, rowid FROM job_history "
+                "WHERE job_id=?)")
+        args.append(before_id)
+    sql += " ORDER BY h.finished DESC, h.rowid DESC LIMIT ?"
+    args.append(max(1, int(limit)))
+    try:
+        with _conn() as c:
+            return [_history_row(r) for r in c.execute(sql, args).fetchall()]
+    except Exception as e:
+        logger.warning(f"jobs: history_recent failed: {e}")
+        return []
+
+
+def history_delete(job_id: str) -> bool:
+    """Remove a job's history row and thumbnail before they expire. While the job row
+    still lives, a `history_deleted` tombstone goes into its meta so no later writer
+    (merge_meta, hand_over, the prune backstop, a backfill) brings the row back. The
+    job's `updated` is not touched. False when nothing was there or on any error."""
+    if not _active:
+        return False
+    try:
+        with _conn() as c:
+            n = c.execute("DELETE FROM job_history WHERE job_id=?", (job_id,)).rowcount
+            n += c.execute("DELETE FROM job_history_thumb WHERE job_id=?", (job_id,)).rowcount
+            if c.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone():
+                c.execute("UPDATE jobs SET meta_json=? WHERE id=?",
+                          (json.dumps({**_read_meta(c, job_id), "history_deleted": True},
+                                      default=str), job_id))
+        return n > 0
+    except Exception as e:
+        logger.warning(f"jobs: history_delete failed for job {job_id}: {e}")
+        return False
+
+
+def history_prune_once(now: Optional[int] = None) -> int:
+    """Delete history rows (and their thumbnails) finished more than `history_days`
+    ago; nothing when history_days <= 0 (keep forever). Returns rows removed."""
+    if _HISTORY_DAYS <= 0:
+        return 0
+    cutoff = int(now if now is not None else time.time()) - int(_HISTORY_DAYS * 86400)
+    with _conn() as c:
+        c.execute("DELETE FROM job_history_thumb WHERE job_id IN "
+                  "(SELECT job_id FROM job_history WHERE finished < ?)", (cutoff,))
+        return c.execute("DELETE FROM job_history WHERE finished < ?", (cutoff,)).rowcount
 
 
 @contextmanager
@@ -530,7 +871,9 @@ def fail(job_id: str, error: str, meta: Optional[dict] = None) -> None:
         if meta:
             sets += ", meta_json=?"
             args.append(json.dumps({**_read_meta(c, job_id), **meta}))
-        c.execute(f"UPDATE jobs SET {sets} WHERE id=? AND {_LIVE}", (*args, job_id))
+        cur = c.execute(f"UPDATE jobs SET {sets} WHERE id=? AND {_LIVE}", (*args, job_id))
+        if cur.rowcount == 1:                       # first terminal write only
+            _record_history_safe(c, job_id)
 
 
 def _is_live(job_id: str) -> bool:
@@ -560,7 +903,10 @@ def hand_over(job_id: str, owner: str) -> bool:
             f"WHERE id=? AND status='done' AND task NOT IN "
             f"({','.join('?' * len(_NON_MEDIA_TASKS))})",
             (owner, now, _DEFAULT_TTL, job_id, *_NON_MEDIA_TASKS))
-        return cur.rowcount > 0
+        moved = cur.rowcount > 0
+        if moved:                                   # the history follows the owner
+            _record_history_safe(c, job_id)
+        return moved
 
 
 def merge_meta(job_id: str, meta: dict) -> None:
@@ -572,6 +918,7 @@ def merge_meta(job_id: str, meta: dict) -> None:
     with _conn() as c:
         c.execute("UPDATE jobs SET meta_json=? WHERE id=?",
                   (json.dumps({**_read_meta(c, job_id), **meta}), job_id))
+        _record_history_safe(c, job_id)             # no-op while the job is live
 
 
 def complete(job_id: str, blobs, meta: Optional[dict] = None) -> list[dict]:
@@ -601,13 +948,18 @@ def complete(job_id: str, blobs, meta: Optional[dict] = None) -> list[dict]:
         with open(os.path.join(job_dir, fname), "wb") as f:
             f.write(blob.data)
         entry = {"n": n, "mime": blob.mime, "kind": blob.kind, "filename": fname,
-                 "sha256": hashlib.sha256(blob.data).hexdigest()}
+                 "bytes": len(blob.data), "sha256": hashlib.sha256(blob.data).hexdigest()}
         if orig:
             entry["name"] = orig
         manifest.append(entry)
+    # The history preview, made OUTSIDE the transaction (Pillow work; complete() runs
+    # in a worker thread): the first image result. Video/audio get none; for a 3D job
+    # the first image may be a texture.
+    thumb = next((t for t in (_make_thumb(b.data, b.mime) for b in blobs
+                              if (b.mime or "").startswith("image/")) if t), None)
     with _conn() as c:                              # one connection: read meta + update
         meta = {**_read_meta(c, job_id), **(meta or {})}   # keep inputs persisted at create time
-        _mark_done(c, job_id, meta, manifest)
+        _mark_done(c, job_id, meta, manifest, thumb)
     return manifest
 
 
@@ -618,12 +970,12 @@ def complete_json(job_id: str, payload, meta: Optional[dict] = None) -> None:
         _mark_done(c, job_id, meta or {}, [payload])
 
 
-def _mark_done(c, job_id: str, meta: dict, results: list) -> None:
+def _mark_done(c, job_id: str, meta: dict, results: list, thumb: Optional[tuple] = None) -> None:
     """The one done-UPDATE. Re-points `backend` to where the job actually ran
     (meta['backend']) — after a failover that differs from the create() value."""
     now = int(time.time())
     sets = "status='done', error=NULL, updated=?, result_count=?, results_json=?, meta_json=?"
-    args = [now, len(results), json.dumps(results), json.dumps(meta)]
+    args = [now, len(results), json.dumps(results), json.dumps(meta, default=str)]
     if meta.get("backend"):
         sets += ", backend=?"
         args.append(meta["backend"])
@@ -636,6 +988,12 @@ def _mark_done(c, job_id: str, meta: dict, results: list) -> None:
                 _keep_profile(c, job_id, row["alias"], row["backend"], rec, now)
         except Exception as e:
             logger.warning(f"jobs: failed to persist run_profile for job {job_id}: {e}")
+    if cur.rowcount == 1:
+        try:
+            if _record_history(c, job_id):
+                _store_thumb(c, job_id, thumb)
+        except Exception as e:
+            logger.warning(f"jobs: failed to write job_history for job {job_id}: {e}")
 
 
 def _read_meta(c, job_id: str) -> dict:
@@ -825,6 +1183,8 @@ def reconcile_orphans() -> int:
         cur = c.execute(
             "UPDATE jobs SET status='failed', error='interrupted by process restart', updated=? "
             "WHERE status IN ('running','queued')", (int(time.time()),))
+        for r in rows:
+            _record_history_safe(c, r[0])
     out = []
     for r in rows:
         try:
@@ -851,10 +1211,38 @@ def prune_once() -> int:
             f"SELECT id FROM jobs WHERE (created + ttl_s) < ? AND NOT ({_LIVE})",
             (now,)).fetchall()]
     for jid in ids:
+        _history_backstop(jid)
         _delete(jid)
     if ids:
         logger.info(f"jobs: pruned {len(ids)} expired job(s)")
     return len(ids)
+
+
+def _history_backstop(job_id: str) -> None:
+    """Before a prune deletes a job: make sure its history row exists, and take a
+    thumbnail from the result file if the row has none yet (rows from the backfill,
+    or written before the history existed). Runs in prune_once's worker thread."""
+    try:
+        with _conn() as c:
+            row = c.execute("SELECT task, results_json FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row is None or row["task"] in _NON_MEDIA_TASKS:
+                return
+            if c.execute("SELECT 1 FROM job_history WHERE job_id=?", (job_id,)).fetchone() is None:
+                if not _record_history(c, job_id):
+                    return
+            if c.execute("SELECT 1 FROM job_history_thumb WHERE job_id=?",
+                         (job_id,)).fetchone() is not None:
+                return
+            try:
+                results = json.loads(row["results_json"] or "[]")
+            except Exception:
+                results = []
+        thumb = _thumb_from_files(job_id, results)      # file + Pillow outside the txn
+        if thumb:
+            with _conn() as c:
+                _store_thumb(c, job_id, thumb)
+    except Exception as e:
+        logger.warning(f"jobs: job_history backstop failed for job {job_id}: {e}")
 
 
 async def prune_loop(interval_s: int = 3600) -> None:
@@ -864,4 +1252,10 @@ async def prune_loop(interval_s: int = 3600) -> None:
             await asyncio.to_thread(prune_once)
         except Exception as e:
             logger.warning(f"jobs: prune failed: {e}")
+        try:
+            n = await asyncio.to_thread(history_prune_once)
+            if n:
+                logger.info(f"jobs: removed {n} job_history row(s) older than {_HISTORY_DAYS:g} days")
+        except Exception as e:
+            logger.warning(f"jobs: history prune failed: {e}")
         await asyncio.sleep(interval_s)

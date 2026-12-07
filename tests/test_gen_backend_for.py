@@ -148,6 +148,13 @@ class JobViewFields(unittest.TestCase):
         self.assertEqual(view["rig"], "generic")
         self.assertNotIn("rig_spec", view)          # a ComfyUI rig has no bone spec to name
 
+    def test_pinned_values_stay_out_of_the_client_view(self):
+        """`meta.pins` (admin-pinned VALUES, kept for the job history) is the alias's
+        private setup — a client polling its job must not read hidden pins."""
+        view = self._view({"pins": {"5.text": "secret style"}, "fixed": ["5.text"]})
+        self.assertNotIn("pins", view["meta"])
+        self.assertEqual(view["meta"]["fixed"], ["5.text"])
+
 
 if __name__ == "__main__":
     unittest.main()
