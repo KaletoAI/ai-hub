@@ -77,6 +77,30 @@ class ComfySpeech(unittest.IsolatedAsyncioTestCase):
         # The upload is accepted; only the absence of a live GPU prevents dispatch.
         self.assertEqual(error.exception.status_code, 503)
 
+    async def _captured_gen(self, body):
+        seen = {}
+
+        async def fake_run(gen, req, **kw):
+            seen.update(gen)
+            return {"status": "failed", "error": "stop"}
+        self.cand["mapping"] = {"text": {"node": "1", "field": "audio"}}
+        with patch.object(main, "run_generation", fake_run):
+            with self.assertRaises(main.HTTPException):
+                await main.audio_speech(request(body), None)
+        return seen
+
+    async def test_backend_pin_is_forwarded(self):
+        # Without it a pinned speech test silently ran on whichever backend was free.
+        seen = await self._captured_gen({"model": "ming", "input": "Hallo", "backend": " rtx-3090 "})
+        self.assertEqual(seen.get("backend"), "rtx-3090")
+        seen = await self._captured_gen({"model": "ming", "input": "Hallo"})
+        self.assertNotIn("backend", seen)
+
+    async def test_non_string_backend_refused(self):
+        with self.assertRaises(main.HTTPException) as error:
+            await main.audio_speech(request({"model": "ming", "input": "Hallo", "backend": 3}), None)
+        self.assertEqual(error.exception.status_code, 400)
+
     async def test_inconsistent_reference_keys_are_refused_before_dispatch(self):
         import copy
         other = copy.deepcopy(self.cand)

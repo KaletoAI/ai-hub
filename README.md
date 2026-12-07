@@ -3025,6 +3025,10 @@ dispatch. The backend needs `comfy_input_dir` for reference-file uploads. The Vo
 lists these aliases even when their backend is busy/offline and offers an optional
 model-specific language value (for example `German`, if that model expects it).
 
+`/v1/audio/speech` accepts the same optional `"backend": "<name>"` pin as
+`/v1/generations` (playground/testing); the response header `x-gateway-backend` names
+where it ran.
+
 The schema's `tts` block guesses `clone.required` (a zero-shot workflow without a preset
 voice but with a transcript field counts as reference-only). An optional candidate key
 `tts` corrects what the heuristics cannot know: `"clone_required": false` for a model that

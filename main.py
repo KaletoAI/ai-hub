@@ -3671,8 +3671,13 @@ async def audio_speech(request: Request, authorization: Optional[str] = Header(N
     requested_format = body.get("response_format")
     if requested_format is not None and requested_format not in ("wav", "mp3", "flac", "opus", "aac"):
         raise HTTPException(400, "unsupported speech response_format")
-    view = await run_generation({"model": alias, "prompt": text, "params": params,
-                                 "output": {"mode": "sync"}}, request, upload_files=uploads)
+    pin = body.get("backend")
+    if pin is not None and not isinstance(pin, str):
+        raise HTTPException(400, "`backend` must be a string")
+    gen = {"model": alias, "prompt": text, "params": params, "output": {"mode": "sync"}}
+    if pin and pin.strip():
+        gen["backend"] = pin.strip()      # same pin as POST /v1/generations (was silently dropped)
+    view = await run_generation(gen, request, upload_files=uploads)
     if view.get("status") != "done":
         raise HTTPException(502, f"speech generation {view.get('status')}: {view.get('error')}")
     result = next((r for r in view.get("results", [])
