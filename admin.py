@@ -439,7 +439,7 @@ a.fdots{position:relative;z-index:1;color:inherit;text-decoration:none}
 .pwr .btn{margin:0}
 .pwrsafe{background:#16361f;color:var(--ok);font-weight:700;font-size:13px;padding:3px 10px;border-radius:6px}
 .pwrhung{background:#3a1b1b;color:var(--bad);font-weight:700;font-size:13px;padding:3px 10px;border-radius:6px}
-details.optblock pre.tlog{white-space:pre-wrap;word-break:break-all;background:var(--input);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0;font:12px/1.45 ui-monospace,monospace}
+details.optblock pre.tlog,.bpane pre.tlog{white-space:pre-wrap;word-break:break-all;background:var(--input);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0;font:12px/1.45 ui-monospace,monospace}
 details.optblock .tacts{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 4px}
 .badge{font-size:11px;font-weight:500;padding:1px 7px;border-radius:10px;margin-left:7px;white-space:nowrap}
 .badge.ok{background:#16361f;color:var(--ok)}.badge.bad{background:#3a1b1b;color:var(--bad)}.badge.muted{background:#23262d;color:var(--dim-2)}
@@ -3930,8 +3930,12 @@ async def backend_save(request: Request):
                                 "backend by name); pick another name")
                 break
     # ── core: identity, url, cost tier, the facet's own limits, the api key ──
-    b.update({"name": name, "type": new_type, "url": url,
-              "paid": new_type in adapters.BILLING_TYPES or bool(f.get("paid"))})
+    b.update({"name": name, "type": new_type, "url": url})
+    paid = new_type in adapters.BILLING_TYPES or bool(f.get("paid"))
+    if paid or "paid" in old:
+        b["paid"] = paid                # absent = unpaid: an unticked box never adds the key
+    else:
+        b.pop("paid", None)
     mc, mc_err = _int_field(f.get("max_concurrent"), "max_concurrent", "unlimited")
     if mc_err:
         problems.append(mc_err)

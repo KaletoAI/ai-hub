@@ -9,7 +9,9 @@ Renamed from llm-gateway on 2026-09-08 (prod: /opt/ai-hub, unit ai-hub.service).
 An OpenAI-compatible reverse proxy that fans one endpoint out across many backends:
 local LLM servers (llama.cpp / llama-swap / vLLM / Ollama), cloud APIs (Together.ai /
 OpenAI / OpenRouter / Anthropic), ComfyUI image/video/3D servers and cloud 3D services
-(Meshy, Tripo). It adds per-backend discovery, one queued scheduler with failover,
+(Meshy, Tripo), and composite cloud accounts that serve chat AND paid media under one key
+(wiro, LU Labs, NanoGPT, Venice). A backend is a host ROW (a box or an account) with one
+facet per service on it. It adds per-backend discovery, one queued scheduler with failover,
 virtual aliases, concurrency caps, multi-user auth + quotas, call parking, a
 media-generation subsystem (workflow mapping, LoRAs, jobs), a normalized
 reasoning toggle, **managed hosts** (GPU machines rented on demand from Thunder Compute,
@@ -37,6 +39,10 @@ venv/bin/uvicorn main:app --host 0.0.0.0 --port 4000   # add --reload for dev
 - `config.yaml` is gitignored and **hot-reloaded** on save (watchfiles; the watch is on
   the directory, so rename-replace saves and a symlinked config work). Read **only at
   startup**: `stats.enabled` and the stats/jobs/faults DB paths.
+- Backends live in the store only (`store.db`, edited in `/ui` → Backends). A
+  `backends:` section in `config.yaml` is imported ONCE per id (`type:name`,
+  `store.import_config_backends`) and then ignored — later edits, and entries deleted in
+  the console, are never re-read; each load warns while the section is still there.
 - `requirements.txt` omits `watchfiles` and `websockets`; both ship with
   `uvicorn[standard]`. Keep it that way.
 - **No linter, no build step, no blanket test suite** — only targeted stdlib `unittest`
@@ -78,9 +84,9 @@ hot-reload-safe. Modules marked *pure* do no I/O and import neither `main` nor
 
 | Module | Role |
 |---|---|
-| `main.py` | Config load/hot reload, discovery loop, routing, every HTTP endpoint, auth/quotas, parking, generation orchestration, Responses bridge endpoints. `load_config` → `rebuild_backends` / `rebuild_virtual_models` → `rebuild_route_index`; `refresh_backend` = discovery; `build_backend_adapters` keeps unchanged adapter instances (`adopt_state`). |
-| `adapters.py` | Per-backend protocol seam: `OpenAIAdapter` (chat/completions/embeddings/TTS, stream normalizer), `AnthropicAdapter` (verbatim `/v1/messages` passthrough), `ComfyUIAdapter` (workflow mapping, bypass/prune, watchdog, ws progress, targeted stop), `CloudTaskAdapter` + `MeshyAdapter`/`TripoAdapter`, `RunpodAdapter` (ComfyUI workflows on RunPod Serverless, via the `GenIO` build seam), `WiroAdapter` / `LuLabsAdapter` (composite chat + media accounts). |
-| `wiro.py`, `lulabs.py` | *Pure* halves of the wiro.ai and LU Labs composite accounts (catalog rows → endpoints, native fields, request bodies, task/job states). |
+| `main.py` | Config load/hot reload, discovery loop, routing, every HTTP endpoint, auth/quotas, parking, generation orchestration, Responses bridge endpoints. `load_config` → `rebuild_backends` (flat backends from the store rows: derived urls, `host_rows`) / `rebuild_virtual_models` → `rebuild_route_index`; `refresh_backend` = discovery; `build_backend_adapters` keeps unchanged adapter instances (`adopt_state`). |
+| `adapters.py` | Per-backend protocol seam: `OpenAIAdapter` (chat/completions/embeddings/TTS, stream normalizer, automatic `cache_control` passthrough), `AnthropicAdapter` (verbatim `/v1/messages` passthrough), `ComfyUIAdapter` (workflow mapping, bypass/prune, watchdog, ws progress, targeted stop), `CloudTaskAdapter` + `MeshyAdapter`/`TripoAdapter`, `RunpodAdapter` (ComfyUI workflows on RunPod Serverless, via the `GenIO` build seam), `CompositeAccount` (one account = an internal text side + media side, one bid/pool/snapshot) with thin subclasses `NanoGPTAdapter` / `VeniceAdapter` / `WiroAdapter` / `LuLabsAdapter`. |
+| `wiro.py`, `lulabs.py`, `nanogpt.py`, `venice.py` | *Pure* media halves of the composite accounts (catalog rows → endpoints, native fields, request bodies, task/job states). |
 | `meshy.py`, `tripo.py` | *Pure* halves of the cloud 3D vendors; same duck-typed module interface (`KIND`, `ENDPOINTS`, `OPTION_FIELDS`, `build_request`, `parse_task`, …). |
 | `cloudtask.py` | *Pure* leaf for both: `TaskState`, the `opt__<key>` option-form reader/writer. |
 | `s3vol.py` | S3 SigV4 client for RunPod volumes. |
@@ -91,8 +97,8 @@ hot-reload-safe. Modules marked *pure* do no I/O and import neither `main` nor
 | `jobs.py` | Generation job store (SQLite + `jobs/<id>/` artifacts); terminal states are final. |
 | `stats.py` | Optional call log (SQLite WAL + gzip body files), aggregates, month-cost quota. Data only — `admin` renders. |
 | `faults.py` | Backend fault log (memory ring + `faults.db`), always on. |
-| `store.py` | Writable SQLite store — the console's source of truth (seeded once from config); secrets encrypted via `secret.key`. |
-| `admin.py` | The `/ui` console (tabs, live morph, forms). |
+| `store.py` | Writable SQLite store — the console's source of truth and the ONLY source of backends: `backends_v2` = one row per host/account (`HOST_FIELDS`: address, label, `max_concurrent`/`parallel_facets`/`discovery_interval_s`, GPU flags, `managed`) holding its facets (flat backend dicts, keys encrypted via `secret.key`); flat facade `list/get/upsert/delete_backend`, `derive_facet_url`, the legacy `backends` table dual-written as rollback copy. |
+| `admin.py` | The `/ui` console (tabs, live morph, forms). Backends: one table of rows, the open row as tabs — General (the row), Managed host, Power, one per facet (each its own form posting only its field groups). |
 | `previewanim.py` | Idle animation injected into a rigged GLB for the `/ui` inspection view only. |
 | `netscan.py` | *Pure* LAN scan behind Backends → Scan network. |
 | `power.py` | *Pure* half of backend power control (switch a device off/on safely via a host script over ssh): the fixed command contract, `parse_result`, state mapping, boot reconciliation, the `authorized_keys` line. |
@@ -163,6 +169,30 @@ Each of these once failed without an error; the full story is in `docs/architect
 - A form switches panes by `display` only — a field not rendered is read as CLEARED.
 - Secrets are never rendered back (backend keys, provider/HF tokens); provider tokens
   are not part of `store.get_settings()`.
+
+**Backends (host rows + facets)** (`store.py` Backends v2, `admin.py` Backends console)
+- A backend ROW is the host/account; it owns `max_concurrent` (cap on the SUM of in-flight
+  over all its facets, draining/disabled ones included), `parallel_facets` (absent = on),
+  the default `discovery_interval_s` and the GPU flags (absent = the default; stored only
+  with a ComfyUI facet). `main` reads them into `host_rows` — never onto facet dicts.
+- A facet keeps its routing id `type:name` across row renames and `move_facet`; membership
+  is explicit (an existing facet stays in its row whatever its url/`host` says).
+- A blank facet url is DERIVED from the row's address at runtime (`derive_facet_url`,
+  filled on the fresh rebuild dicts only) and never written back to `backends_v2`; a Save
+  stores a url equal to the derived one as "". The legacy table gets the derived url. A
+  facet on a managed host keeps its tunnel url.
+- A console Save writes only the field groups its form posted (`_posted_groups`; an
+  absent field reads as CLEARED); an untouched Save changes nothing (no default written
+  out, no secret cleared) — `test_backends_untouched_save.py`.
+- Power control data stays ON its facet (keys and pins are keyed by its id); one power
+  facet per row — a second is refused until the first is cleared.
+- A composite cloud account (wiro, LU Labs, NanoGPT, Venice) is ONE facet: one id, one
+  cap, one key. Never split it into a chat and a media facet (double cap/grants, can bill
+  twice).
+- `cache_control` passthrough on the Messages bridge is automatic: on for a public URL,
+  off for a LAN one; an HTTP 400 on a body with kept breakpoints gets ONE retry without
+  them, and only a success of that retry is learned (per adapter, memory only). The
+  `prompt_cache` flag is ignored.
 
 **Managed hosts** (billing money — read `docs/architecture.md` first)
 - A mutating provider call only on an item found BY UUID in a fresh list; an instance

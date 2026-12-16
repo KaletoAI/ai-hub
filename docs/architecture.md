@@ -1927,7 +1927,9 @@ never carries `power`) — a group it does not post keeps every stored value, it
 clean-up included, because an absent field reads as CLEARED. The URL field shows ''
 with the derived default as grey placeholder (`store.derive_facet_url`) when the stored
 url is blank or equal to it; Save stores "" there and refuses a blank url where no
-default exists. "+ New" (`/ui/backends/host-new`: name, address, an optional first
+default exists. An unticked cost tier never ADDS `paid: false` to a facet without the
+key (absent = unpaid; a stored value is kept as the box says) — an untouched Save
+changes nothing (`test_backends_untouched_save.py`). "+ New" (`/ui/backends/host-new`: name, address, an optional first
 type; its kind bar `_new_kind_bar` offers "Managed host (rented GPU)" → `?mhost_new=1`)
 and `+` create a DISABLED facet (`_add_facet`; on a managed row `_add_managed_facet`,
 see Managed hosts → Console) named the row, else
@@ -3184,14 +3186,14 @@ never its provenance: a present file LAN-synced before its URL entry existed rea
 `URL ✓`/`HF auto` — the manifest's `source` is shown nowhere. EVERY managed host is a
 row of the Backends table (badge `managed`; `set_managed_host` links/creates its row —
 also one without ComfyUI or without any backend), and `_dash_hosts` puts the long-run
-banner on the Dashboard. Attaching a service is NOT in the phase-5a console (the
-managed-host tab is the next phase): a facet tab of an attached facet renders no
-attachment field and does not post the `managed` field group, so its Save keeps
-`host`/`local_port`/`remote_port`/`svc_*` and the tunnel url as stored (the url is shown
-readonly — never disabled); `+ facet` is refused on a managed host's row. The
-`managed` group of `backend_save` stays for a POST that names all groups (or none — the
-legacy full-form contract): one `host` stored (a `host_managed` select value, else the
-free-text `host`). `backend_save` starts from the
+banner on the Dashboard. Since phase 5b a service is attached on that row: `+ service`
+(`backend_facet_add` → `_add_managed_facet`) creates it attached and disabled, and the
+facet tab of an attached facet posts the `managed` field group (hidden `host_managed`,
+the remote port, for `openai` the `svc_*` fields; the tunnel url shown readonly — never
+disabled). A facet that is not attached posts no `managed` group, so its Save keeps
+`host`/`local_port`/`remote_port`/`svc_*` as stored; a POST that names all groups (or
+none — the legacy full-form contract) stores one `host` (a `host_managed` select
+value, else the free-text `host`). `backend_save` starts from the
 old row, drops any legacy `thunder` key and, with a managed host, refuses (400, form as
 typed) an unknown host, a type without a profile, a config-defined identity (R-K3), a
 remote port missing/out of range/taken on that host, a second ComfyUI, a slug
@@ -4217,7 +4219,13 @@ attachment and power included), the derived URL (`VENDOR_URLS` = adapters' URLs,
 derive table, blank/equal stored "", runtime fill never written back, an override kept,
 no default → refused), `+ facet` naming and disabled, Delete backend refused with
 facets/managed, a refused save 400 on its own tab as typed, and every new action
-POST-only and same-origin).
+POST-only and same-origin);
+`test_backends_untouched_save.py` (acceptance on prod-shaped rows — openai LAN and cloud,
+anthropic, comfyui with power, meshy, wiro, lulabs, nanogpt, venice, a managed ComfyUI
+facet: every Save form of every row, serialised as a browser submits it untouched,
+changes no stored field — none added, dropped or retyped, no secret cleared — and
+answers 303 to its own row and tab; the Power tab's `pre.tlog` key lines wrap inside
+the pane).
 `test_current_model.py` (llama-swap's `<backend>/current`: every wrong pick is a
 plausible answer — a chat call handed to the embedding model loaded beside it, a pick
 against a stale list or a "pick something" fallback that SWAPS a model in, a backend
