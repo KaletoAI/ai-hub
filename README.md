@@ -2011,8 +2011,10 @@ to at least the default TTL from the handover.
 
 ### Hosts & VRAM policy
 
-Backends group by the physical box they run on (`host` field, else the URL's
-host/IP — shown in `/health` and the Backends tab's **Hosts · GPU policy** panel).
+Backends group by the physical box (host) they belong to — shown in `/health` and the
+Backends tab's **Hosts · GPU policy** panel. A backend stays on the host it was created
+on; a new backend joins the host its `host` field (else the URL's host/IP) matches, and
+the per-host label and flags below are stored on the host.
 Per host, four flags decide who may use its GPU and when ComfyUI's VRAM is freed.
 ComfyUI never releases its model cache by itself, so the gateway does:
 

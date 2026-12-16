@@ -188,10 +188,11 @@ backends = list(config_backends)                              # store merges in 
 
 
 def backend_host(b: dict) -> str:
-    """The physical box a backend runs on: the explicit `host` field, else the
-    URL's hostname/IP. Backends sharing an IP group automatically — k12/evo run
-    llama-swap AND ComfyUI on one GPU, and host-level policies (see
-    docs/host-coordination-plan.md) need to know they belong together."""
+    """The LEGACY host string of a backend: the explicit `host` field, else the URL's
+    hostname/IP (= store.backend_group_key). Since backends v2 phase 4 it is the host
+    only of a CONFIG-ONLY backend (one with no v2 row) — and even then, a row whose
+    `group_key` equals it claims it (rebuild_backends); a store facet's host is its ROW.
+    Also R-W6's "a backend runs on a host of that name" check."""
     h = (b.get("host") or "").strip()
     if h:
         return h
@@ -220,12 +221,15 @@ def rebuild_backends() -> None:
             merged[backend_id(b)] = b      # store overrides config per (name, type)
     row_of: dict = {}
     row_settings: dict = {}
+    row_by_key: dict = {}          # legacy group_key → first row (by name) carrying it
     for r in rows:
         bids = [backend_id(f) for f in r.get("facets") or ()]
         row_settings[r["name"]] = {**{k: r[k] for k in store.HOST_FIELDS if k in r},
                                    "bids": bids}
         for bid in bids:
             row_of[bid] = r["name"]
+        if r.get("group_key"):
+            row_by_key.setdefault(r["group_key"], r["name"])
     backends = sorted(merged.values(), key=lambda b: b.get("priority", 100))   # list order only
     _warn_gen_name_clashes(backends)
     for b in backends:
@@ -240,12 +244,24 @@ def rebuild_backends() -> None:
     # URL are derived there (and written onto these dicts).
     sync_host_controllers()
     sync_volume_controllers()
-    backend_hosts = {backend_id(b): backend_host(b) for b in backends}
+    # ONE notion of host (backends v2 phase 4): a store facet's host is its ROW (explicit
+    # membership — two facets on one IP in different rows are different hosts, an LLM
+    # and a ComfyUI in one row share it whatever their URLs). A config-only backend keeps
+    # the legacy string (backend_host), claimed by the row whose group_key equals it, so
+    # a config LLM next to a store ComfyUI on one box stays "shared" as before.
+    backend_hosts = {}
+    for b in backends:
+        bid = backend_id(b)
+        if bid in row_of:
+            backend_hosts[bid] = row_of[bid]
+        else:
+            h = backend_host(b)
+            backend_hosts[bid] = row_by_key.get(h, h)
     backend_host_row, host_rows = row_of, row_settings
     host_backends = {}
     for bid, h in backend_hosts.items():
         host_backends.setdefault(h, []).append(bid)
-    apply_hosts()
+    apply_hosts(rows)                      # labels + policy flags from the SAME snapshot
     rebuild_route_index()                  # backend set/enabled flags changed
 
 
@@ -276,11 +292,16 @@ def _warn_gen_name_clashes(blist: list) -> None:
                        "either one (a paid RunPod run included); rename one of them")
 
 
-def apply_hosts() -> None:
-    """Refresh the per-host settings cache (labels + policy flags) from the store —
-    read on the request path by _media_busy_hosts, so no DB hit per request."""
+def apply_hosts(rows: Optional[list] = None) -> None:
+    """Refresh the per-host settings cache (labels + policy flags, keyed by ROW name)
+    from the v2 rows — read on the request path by _media_busy_hosts/_host_flag, so no
+    DB hit per request. `rows`: rebuild_backends' snapshot; None = read the store (the
+    console's host save)."""
     global hosts_meta
-    hosts_meta = store.get_hosts() if store.is_active() else {}
+    if rows is not None:
+        hosts_meta = {r["name"]: m for r in rows for m in (store.host_meta(r),) if m}
+    else:
+        hosts_meta = store.get_hosts() if store.is_active() else {}
 
 
 def _media_busy_hosts() -> set:
@@ -348,15 +369,15 @@ backend_context: dict[str, dict[str, int]] = {}
 # only: a restart must ask again, the loaded model is not the gateway's to remember.
 backend_running: dict[str, list] = {}
 backend_inflight: dict[str, int] = {}                          # name → current in-flight requests
-backend_hosts: dict[str, str] = {}                             # bid → host (explicit `host` or URL IP)
+backend_hosts: dict[str, str] = {}                             # bid → host: v2 ROW name (config-only: legacy string, see rebuild_backends)
 backend_tps: dict[str, float] = {}                             # bid → EWMA output tok/s (speed routing; runtime-only, resets on restart)
-host_backends: dict[str, list] = {}                            # host → [bid, …] (rebuild_backends)
+host_backends: dict[str, list] = {}                            # host (row name) → [bid, …] (rebuild_backends)
 # Backends v2 host ROWS (store.list_backend_hosts, rebuild_backends) — the host-level
 # settings live here and NEVER on the flat backend dicts (a save writes those back).
 # Store facets only: a config-only backend has no row and so no host settings.
 backend_host_row: dict[str, str] = {}                          # bid → v2 row name
-host_rows: dict[str, dict] = {}                                # row name → {max_concurrent?, parallel_facets?, discovery_interval_s?, "bids": [bid, …]}
-hosts_meta: dict[str, dict] = {}                               # host → {label, avoid_llm_during_media, …}
+host_rows: dict[str, dict] = {}                                # row name → {<store.HOST_FIELDS present>, "bids": [bid, …]}
+hosts_meta: dict[str, dict] = {}                               # row name → {label?, <policy flags>?} (store.host_meta)
 backend_adapters: dict = {}                                    # name → BackendAdapter instance
 gen_speed: dict = {}                                           # "alias|bid" → routing seconds: median of gen_speed_runs
 gen_speed_runs: dict = {}                                      # "alias|bid" → last successful run times (scheduler.speed_runs)
@@ -4541,13 +4562,15 @@ async def _wait_backend_up(backend: dict, timeout_s: float = 30.0) -> None:
 
 
 def _host_flag(host: str, key: str) -> bool:
-    """A host's GPU-policy flag: stored value, else the default `scheduler.HOST_FLAGS`
-    gives it (the console reads the same table — one answer for an untouched host)."""
+    """A host's (v2 row's) GPU-policy flag: the value on the row, else the default
+    `scheduler.HOST_FLAGS` gives it (the console reads the same table — one answer for
+    an untouched host)."""
     return scheduler.host_flag(hosts_meta.get(host), key, _shared_host(host))
 
 
 def _shared_host(host: str) -> bool:
-    """A host running BOTH an LLM and a ComfyUI backend — they share its GPU."""
+    """A host (v2 row) running BOTH an LLM and a ComfyUI backend — they share its GPU.
+    By row membership, never by URL: two facets on one IP in different rows are not."""
     kinds = {bid.split(":", 1)[0] for bid in host_backends.get(host, ())}
     return "comfyui" in kinds and len(kinds) > 1
 
@@ -6665,7 +6688,12 @@ def gateway_info() -> dict:
             "models_deny": ", ".join(adapters.parse_model_filter(b.get("models_deny"))),
             "models_extra": ", ".join(adapters.parse_model_filter(b.get("models_extra"))),
             "decision_models": ", ".join(adapters.parse_model_filter(b.get("decision_models"))),
+            # the HOST (v2 row name; config-only: the legacy string) — the Hosts panel
+            # groups and keys its label/flags by it. `host_key` is the legacy string the
+            # facet's own `host` field / URL gives (backend_host): what a NEW backend
+            # types into its host field to join a row by the legacy rule.
             "host": backend_hosts.get(backend_id(b), ""),
+            "host_key": backend_host(b),
             "host_explicit": bool((b.get("host") or "").strip()),
             "source": "config" if backend_id(b) in config_ids else "ui",
             # power control fields — the editor falls back to this summary for a config
@@ -9678,6 +9706,23 @@ def _host_name_refusal(name: str, existing: Optional[dict] = None) -> Optional[s
     if b is not None:
         return (f"backend {backend_id(b)} already runs on a host named {name!r} — "
                 "pick another name")
+    # Backends v2 rows (phase 4): the new host LINKS the row whose group_key is its
+    # name (store._link_managed_row) — only an empty, unlinked one without label/flags
+    # may be taken over; a row named so but keyed otherwise would force a "-2" row.
+    for r in (store.backend_host_summaries() if store.is_active() else ()):
+        if name not in (r["name"], r.get("group_key")):
+            continue
+        if r.get("managed"):
+            return (f"backend host {r['name']!r} already is managed host "
+                    f"{r['managed']!r} — pick another name")
+        if store.host_meta(r):
+            return (f"{name!r} is already a host in the Hosts list ({r['name']}) — pick "
+                    "another name")
+        if r["facets"]:
+            return (f"backend host {r['name']!r} ({', '.join(r['facets'])}) already goes "
+                    f"by {name!r} — pick another name")
+        if r["name"] == name and r.get("group_key") != name:
+            return f"a backend host named {name!r} already exists — pick another name"
     return None
 
 
@@ -10193,14 +10238,18 @@ def delete_managed_host(name: str) -> str:
     why = managed_host_delete_refusal(name)
     if why:
         return why
-    store.set_managed_host(name, None)
+    # its row (backends v2 phase 4) stays, unlinked; the label and coordination flags
+    # on it were the managed host's — left behind they would refuse a new host of this
+    # name (R-W6). Found BY the link, never by name: a row named so may be another box.
+    row = next((r["name"] for r in store.backend_host_summaries()
+                if r.get("managed") == name), None)
+    store.set_managed_host(name, None)             # clears `managed` on that row
     cur = store.get_setting(_HOST_STATE_KEY)
     if isinstance(cur, dict) and name in cur:
         cur.pop(name)
         store.set_settings({_HOST_STATE_KEY: cur})
-    # its label and coordination flags in the Hosts map were the managed host's too
-    # (same key) — left behind they would refuse a new host of this name (R-W6)
-    store.set_host(name, None)
+    if row is not None:
+        store.set_host(row, None)
     apply_hosts()
     apply_managed_hosts()
     return ""
@@ -10513,9 +10562,9 @@ async def health(verbose: bool = True) -> dict:
             for b in backends
         },
         "virtual_models": virtual_models,
-        # Physical-box grouping (explicit `host` field or URL IP) — which backends
-        # share a machine/GPU. Basis for the host-level policies (see
-        # docs/host-coordination-plan.md).
+        # Physical-box grouping (backends v2 rows; config-only backends by their legacy
+        # host string) — which backends share a machine/GPU. Basis for the host-level
+        # policies (see docs/host-coordination-plan.md).
         "hosts": host_backends,
         # Aliases that shadow a real model on a backend they don't map (→ that
         # model is unreachable by its bare name). Empty list = no such conflict.

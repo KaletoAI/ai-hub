@@ -6,8 +6,8 @@ this can go wrong returns plausible data instead of an error: a migration that g
 by the wrong key (two GPUs merged, or one GPU split), a facade that reorders or drops a
 key (routing reads it), an api_key written in plaintext or re-encrypted under a wrong
 secret.key (reads as "" — the backend just fails auth), a second boot that migrates
-again over newer edits, a facet left behind on its old host after a `host`/URL edit,
-a legacy table that drifts so a ROLLBACK to the old code silently loses edits, renamed
+again over newer edits, a facet that silently changes host after a `host`/URL edit
+(membership is explicit since phase 4 — tests/test_backend_rows.py), a legacy table that drifts so a ROLLBACK to the old code silently loses edits, renamed
 discovery-cache keys (offline backend → 403 instead of 503), and the NanoGPT identity
 migration rewriting only one of the two tables.
 """
@@ -243,24 +243,31 @@ class Facade(_Case):
         self.assertEqual(len(h), 5)
         self.assertIn(b, h["dx10-02"]["facets"])
 
-    def test_host_change_moves_facet_and_drops_empty_backend(self):
-        """Editing host/URL in the old UI moves the facet to the matching host (made
-        if needed); a host left without facets disappears instead of lingering."""
-        moved = {**ROWS[0], "url": "http://192.168.8.40:8080/v1", "host": "k12"}
-        store.upsert_backend(moved)
-        self.model[_key(moved)] = moved
+    def test_host_change_keeps_facet_in_its_row_new_facets_follow_the_legacy_rule(self):
+        """Phase 4 (membership explicit): editing host/URL of an EXISTING facet updates
+        it in place in its row — it no longer moves to the row its new host matches;
+        the row's group_key (the legacy matching key) is not rewritten either. A NEW
+        facet without host_row still joins by the legacy rule (made if needed)."""
+        edited = {**ROWS[0], "url": "http://192.168.8.40:8080/v1", "host": "k12"}
+        store.upsert_backend(edited)
+        self.model[_key(edited)] = edited
         self.check()
         h = self.hosts()
-        self.assertIn(moved, h["k12"]["facets"])
-        self.assertEqual([_key(f) for f in h["dx10-02"]["facets"]], [("dx10-02", "comfyui")])
+        self.assertIn(edited, h["dx10-02"]["facets"])
+        self.assertNotIn(_key(edited), [_key(f) for f in h["k12"]["facets"]])
         lone = {**ROWS[4], "url": "https://api.together.ai/v1"}
         store.upsert_backend(lone)
         self.model[_key(lone)] = lone
         self.check()
         h = self.hosts()
-        self.assertEqual(h["together"]["group_key"], "api.together.ai")
+        self.assertEqual(h["together"]["group_key"], "api.together.xyz")
         self.assertEqual(h["together"]["facets"], [lone])
         self.assertEqual(len(h), 5)
+        joins = {"name": "k12-tts", "type": "tts", "url": "http://192.168.8.41:9000", "host": "k12"}
+        store.upsert_backend(joins)
+        self.model[_key(joins)] = joins
+        self.check()
+        self.assertIn(joins, self.hosts()["k12"]["facets"])
         new = {"name": "fresh", "type": "comfyui", "url": "http://10.1.1.1:8188"}
         store.upsert_backend(new)
         self.model[_key(new)] = new
@@ -273,8 +280,9 @@ class Facade(_Case):
         self.check()
         self.assertEqual(self.hosts()["together-2"]["facets"], [clash])
 
-    def test_delete_removes_facet_then_backend(self):
-        """delete_backend removes exactly one facet; the last one takes the host."""
+    def test_delete_removes_facet_and_leaves_the_row(self):
+        """delete_backend removes exactly one facet; since phase 4 the row persists
+        when its last facet goes (only delete_backend_host deletes a row)."""
         store.delete_backend("dx10-02", "comfyui")
         del self.model[("dx10-02", "comfyui")]
         self.check()
@@ -283,7 +291,7 @@ class Facade(_Case):
         store.delete_backend("dx10-02")
         del self.model[("dx10-02", "openai")]
         self.check()
-        self.assertNotIn("dx10-02", self.hosts())
+        self.assertEqual(self.hosts()["dx10-02"]["facets"], [])
         store.delete_backend("does-not-exist", "openai")
         self.check()
 

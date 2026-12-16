@@ -1524,16 +1524,30 @@ blank keeps the stored key, and for a config backend being copied into the store
 `backend_save` takes it from the live backend via `_backend_api_key` — the summary only
 carries `api_key_set`; `test_backend_key_field.py`).
 
-**Backends v2 (`backends_v2`, refactor phase 1 — storage only).** Backends are stored
-as ONE row per physical host: `{name, address, group_key, facets: [...]}`, each facet
-a VERBATIM flat backend dict (routing `name`/`type` unchanged, `api_key` encrypted).
-Grouping key `backend_group_key` = the same rule as `main.backend_host` (explicit
-`host` stripped, else URL hostname, else name). A new host is named after its facets'
-common name, else an explicit non-IP `host`, else the first facet's name; clashes get
-`-2`, `-3`, … . The flat facade (`list/get/upsert/delete_backend`) keeps its old
-signatures and results, so main/admin did not change: an upsert whose grouping key
-changed (the console edited `host`/URL) moves the facet to that host's row, and a row
-left without facets is deleted. `migrate_backends_v2` (run by `init`) copies
+**Backends v2 (`backends_v2`; phase 1 storage, phase 4 the row is the "backend").**
+Backends are stored as ONE row per physical host: `{name, address, group_key, facets:
+[...], <host keys>}`, each facet a VERBATIM flat backend dict (routing `name`/`type`
+unchanged, `api_key` encrypted). The one-time migration groups by `backend_group_key`
+= the same rule as `main.backend_host` (explicit `host` stripped, else URL hostname,
+else name). A new row is named after its facets' common name, else an explicit non-IP
+`host`, else the first facet's name; clashes get `-2`, `-3`, … . The flat facade
+(`list/get/upsert/delete_backend`) keeps its old signatures and results.
+**Membership is explicit (phase 4)**: a facet is in a row because it was PUT there.
+`upsert_backend` updates an EXISTING facet in place in its row whatever `host`/URL it
+now carries; a NEW facet goes into `host_row=<row>` (ValueError, nothing written, for
+an unknown row), else by the legacy rule — the first row whose `group_key` equals its
+`backend_group_key`, else a new row (the old console and hostctl-driven saves rely on
+that; `group_key` survives on the row ONLY as this matching key). Rows persist when
+empty — also when the old console deletes a host's last backend — and go only by
+`delete_backend_host(name)` (the row AND its facets, dual-written to the legacy table;
+returns the removed ids `type:name` for reference clean-up; refused for a managed
+host's row). `create_backend_host(name, address)` (unique, non-blank; empty
+`group_key`, so nothing joins it by URL), `rename_backend_host` (a managed host's row
+only to its managed name), `move_facet(name, type, to_row)` (the facet dict unchanged —
+its `host` FIELD, the managed-host attachment, is never touched; host keys stay with
+their rows). The old console's rename (delete + upsert of the new identity) passes the
+old facet's row as `host_row` (`admin.backend_save`), or a rename would regroup the
+backend by its URL. `migrate_backends_v2` (run by `init`) copies
 `backends` once, in one `BEGIN IMMEDIATE` transaction, guarded by the settings marker
 `backends_v2_migrated` (hidden from `get_settings`); encrypted keys are copied
 verbatim (nothing decrypted, so a wrong `secret.key` cannot lose one). The old table
@@ -1541,8 +1555,27 @@ stays as the ROLLBACK copy: while `_DUAL_WRITE_LEGACY` is on, every facade write
 applies the same change to it in the same transaction, so the previous code version
 finds current data — remove after acceptance. Rollback caveat: edits the OLD code makes
 after a rollback are not seen by v2 when rolling forward (the marker is already set).
-Host-level keys on a row (`max_concurrent`, `parallel_facets`, `discovery_interval_s`;
-phase 3) are described under Concurrency/busy below.
+Host-level keys on a row (`store.HOST_FIELDS`): `max_concurrent`, `parallel_facets`,
+`discovery_interval_s` (phase 3, under Concurrency/busy below), and since phase 4
+`address`, `label`, the four GPU-policy flags (`store.HOST_FLAG_FIELDS` = the keys of
+`scheduler.HOST_FLAGS`, absent = the default; store stays dependency-free, so
+`test_backend_rows.py` pins the two lists equal) and `managed` (the `managed_hosts`
+entry this row IS). `migrate_host_settings` (run by `init` after the other two, marker
+`host_settings_migrated`, one transaction) copies each settings `hosts` entry onto the
+row whose `group_key` equals its key (the old host string; invalid values skipped),
+drops entries matching no row with ONE warning naming them, and links every managed
+host (`_link_managed_row`: the first unlinked row whose `group_key` is its name gets
+`managed` and is renamed to that name when free; else a new EMPTY row `{name, managed,
+group_key: name}` — the group_key so a backend attached later by its `host` field joins
+it by the legacy rule; a taken name gets `-2` + a warning). While `_DUAL_WRITE_LEGACY`
+is on, settings `hosts` stays as the rollback copy and every write of a row's
+label/flags (`set_host`, `set_backend_host_fields`, rename, row delete) re-syncs its
+entry, keyed by the row's `group_key` (else name), in the same transaction; without
+dual-write the migration removes it. `store.get_hosts()`/`set_host()` are a thin
+facade over the rows keyed by ROW NAME (only the old console's Hosts panel uses them —
+they go away with it); `set_host` on a name no row has creates an EMPTY row (the old
+panel could key a host nobody runs on). `set_managed_host` links/creates the row on
+an upsert and clears `managed` on a delete — the row and its facets stay.
 `migrate_nanogpt` runs AFTER `init` (main's `load_config`, also on every hot reload),
 so it reads the store rows from `backends_v2` once migrated and renames the facet there
 and in the legacy table together. Discovery caches (`backend_models`/`backend_context`,
@@ -2589,8 +2622,12 @@ backend → `host` → controller → service (R-W7, `_host_ctl`, only if `has_s
 sync|delete_unknown <paths>)` always answers text ("not driven: …" for a host without a
 controller). `managed_host_refusal(name, entry, new)`: name `[a-z0-9-]` 1–40, not
 starting/ending with `-`; a NEW name collides with nothing (R-W6) — no managed host or
-retained controller, no key of the `hosts` map, no backend's `backend_host()` (a URL
-hostname without a dot counts: `http://gpu-a:8188` is host `gpu-a`) — or two boxes would
+retained controller, no key of the `hosts` map (`store.get_hosts`: rows with a
+label/flags, by row name), no backend's `backend_host()` (a URL hostname without a dot
+counts: `http://gpu-a:8188` is host `gpu-a`), and no v2 row named or keyed so that the
+new host could not cleanly link (one with facets, label/flags or another managed
+host, or one NAMED so whose `group_key` differs; an empty, unlinked row keyed by the
+name — what deleting a managed host leaves — is linked again) — or two boxes would
 share one host policy; the provider known and never changed; `options_of` clean.
 `managed_host_refusal` also asks the provider's `options_refusal` against
 `provider_specs(kind)` — the first CACHED `/v2/specs` of any controller of that kind
@@ -2627,8 +2664,9 @@ accepts — the new-host form's pre-filled name. `host_view` of a driven host ca
 no op, no pending snapshot, **no backend names it** (it would point at a dead forward
 and keep the name taken via R-W6), and — without a controller — the stored record is
 readable and says `off` without uuid/index/pending snapshot (an undriven host may still
-name a billing instance); deleting also drops its `host_state` record and its Hosts-map
-entry. There is no rename (R-W5: the name IS the identity of state, snapshots and
+name a billing instance); deleting also drops its `host_state` record and the
+label/flags of the row LINKED to it (found by `managed`, never by name), and unlinks
+that row — row and facets stay (backends v2 phase 4). There is no rename (R-W5: the name IS the identity of state, snapshots and
 socket). `/health` (full view only) carries `hosts_managed: {name: {provider, phase,
 uptime_s, cost_per_h, services: {bid: status}[, error]}}`. `test_hostctl.py`,
 `test_managed_hosts.py`.
@@ -3511,11 +3549,26 @@ maps the alias, and exposes the resolved model. Recurring concepts:
   the shadowing entries only).
 - **Host coordination** (every box with a ComfyUI backend — the LLM-vs-media policies
   matter on SHARED boxes, the VRAM policy on all; `docs/host-coordination-plan.md`):
-  backends group by physical box (`backend_host`: explicit `host` field, else URL
-  IP → `backend_hosts`/`host_backends`, shown in `/health` and the Backends tab's
-  Hosts panel). A backend attached to a managed host carries the host's NAME as `host`,
-  so all services of one VM group under it — never under the `127.0.0.1` of their
-  tunnel URLs, which would lump every rented VM together with the gateway box. Per-host policies (store settings `hosts`, cached `hosts_meta`):
+  a backend's host is its backends v2 ROW (phase 4, ONE notion of host in main):
+  `rebuild_backends` sets `backend_hosts[bid]` = the row name and `host_backends` =
+  row → [bid], so "shared" (`_shared_host`: an LLM and a ComfyUI in one row) follows
+  membership, never URLs — two facets on one IP in DIFFERENT rows are not shared, an
+  LLM and a ComfyUI in one row are whatever their URLs. A config-only backend (no row)
+  keeps the legacy string `backend_host(b)` (explicit `host` field, else URL IP) — and
+  a row whose `group_key` equals that string claims it, so a config LLM beside a store
+  ComfyUI on one box stays shared (host-row CAPS stay store-only, `host_rows`). Shown
+  in `/health` (`hosts`) and the Backends tab's Hosts panel (summary `host` = row name;
+  `host_key` = the legacy string, offered as suggestions for a backend's `host` field
+  since that is what a NEW backend matches rows by). A backend attached to a managed
+  host carries the host's NAME as `host` (the attachment — R-K2, hostctl, ports — reads
+  that FIELD, never the row), and a new one joins the managed host's linked row by the
+  legacy rule — never the `127.0.0.1` of their tunnel URLs, which would lump every
+  rented VM together with the gateway box. An EXISTING backend whose `host` field is
+  changed to a managed host stays in its row (membership is explicit; `move_facet`).
+  Faults record the row name as `host` from then on (older rows keep the IP).
+  Per-host policies (label + flags ON THE ROW, cached `hosts_meta` = row name →
+  `store.host_meta`, rebuilt from the same snapshot as the maps; `apply_hosts()`
+  re-reads it after a console host save):
   chat candidates on a host with a RUNNING media job sort LAST in `resolve_routes`
   (never dropped; flag `avoid_llm_during_media`, default on);
   opt-in `llm_unload_before_media` GETs llama-swap `/unload` first.
@@ -3741,8 +3794,20 @@ Every test file also says this in its own docstring; this is the overview.
 
 - `test_backends_v2_store.py`: host grouping (= `main.backend_host`), facade results
   identical to the old table, idempotent marker-guarded migration, verbatim encrypted
-  keys, facet moves/deletes, dual-write/rollback copy, `type:name` cache keys, and the
-  NanoGPT identity migration in both orders.
+  keys, in-place edits/deletes leaving the row, dual-write/rollback copy, `type:name`
+  cache keys, and the NanoGPT identity migration in both orders.
+- `test_backend_rows.py`: phase 4 — an existing facet staying in its row on a
+  host/URL edit, `host_row` vs the legacy rule for new facets, empty rows persisting,
+  create/rename/delete/move (dual-write, host keys staying with the row, managed rows
+  protected), the flag list = `scheduler.HOST_FLAGS`, the `get_hosts`/`set_host` facade
+  and its rollback copy, the settings-`hosts` migration (match, dropped + ONE log line,
+  idempotent, rollback copy intact or removed without dual-write), managed-host
+  linkage (linked + renamed when free, empty row, unlink keeps row and facets), and in
+  main: flags/labels read from the row (the after-job free through the real rebuild),
+  one row = shared whatever the URLs / one IP in two rows ≠ shared, a config-only
+  backend claimed by its group_key's row, consistent maps after a move/row delete,
+  the managed attachment still by the facet's `host` field, R-W6 over rows, and the
+  console rename keeping the row.
 - `test_arliai.py`: checkpoint pins, client/default precedence, exact pixel boundary,
   real PNG delivery, malformed results and final uncertain SDNext submits.
 - `test_arliai_console.py`: account-specific checkpoint saves, invalid saves preserving

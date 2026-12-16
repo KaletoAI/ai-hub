@@ -2877,7 +2877,10 @@ async def _backends_view(qp, detail: Optional[str] = None, status: int = 200,
                  + _runpod_volumes_section(vviews)
                  + _hosts_panel(binfo, "" if qp.get("new") else qp.get("host", ""), tviews)
                  + _scan_panel(scan_st))
-    hosts = sorted({b["host"] for b in binfo if b.get("host")})
+    # suggestions for a backend's `host` FIELD: the legacy host strings (host_key), the
+    # values that put a NEW backend into an existing row by the legacy rule — not the
+    # row names the Hosts panel shows
+    hosts = sorted({b.get("host_key") or b["host"] for b in binfo if b.get("host")})
     edit_host = qp.get("host", "")
     if detail is not None:
         pass
@@ -2993,9 +2996,10 @@ def _hosts_panel(binfo: list, sel_host: str, managed: Optional[list] = None) -> 
     """Physical-box grouping under the backend list: one row per host that has a
     ComfyUI backend, and one per MANAGED host (`managed` = [(name, view)]) whatever it
     carries — also a vLLM-only one, or one with nothing attached yet —, with its member
-    backends. Membership is edited on the backend
-    (its `host` field or the URL IP); this panel edits the per-host extras — a label
-    and the GPU policy flags (docs/host-coordination-plan.md).
+    backends. A host is a backends v2 ROW (the summary's `host`, store.get_hosts/
+    set_host keyed by row name): a backend stays in the row it was created in, a NEW one
+    joins the row its `host` field / URL IP matches. This panel edits the per-host
+    extras — a label and the GPU policy flags (docs/host-coordination-plan.md).
 
     Listed: every box with a ComfyUI backend. The LLM-vs-media policies only concern
     a SHARED box (an LLM and a ComfyUI backend on one GPU), but the free-before-job
@@ -3080,8 +3084,9 @@ def _host_form(host: str, shared: bool) -> str:
             f'<div class="formbar"><h2>Host {_esc(host)}</h2>'
             f'{_btn("Save", submit=True)}{_btn("Cancel", "/ui/backends", "secondary")}</div>'
             + _field("label", _inp("label", meta.get("label", ""), placeholder="e.g. K12 box"))
-            + "<p class='hint'>Display label for this physical box. Which backends belong to it is "
-              "set on each backend (its <b>host</b> field; blank = URL host/IP).</p>"
+            + "<p class='hint'>Display label for this physical box. A backend stays on the host "
+              "it was created on; a new backend joins the host its <b>host</b> field (blank = "
+              "URL host/IP) matches.</p>"
             + _field("routing", _checkbox("avoid_llm", avoid, "avoid LLM routing during media jobs",
                                           "while this host's ComfyUI is generating, its LLM backends are "
                                           "tried LAST (never skipped) — a llama-swap model load would abort "
@@ -3575,11 +3580,18 @@ async def backend_save(request: Request):
     else:
         b.pop("sampling_defaults", None)        # blank = forward the client body untouched
     renamed = 0
+    row = None
     if orig and (oname != name or otype != new_type):
-        store.delete_backend(oname, otype)      # identity changed (rename / type change)
+        # identity changed (rename / type change): the new identity is a NEW facet, so
+        # it is put into the row the old one was in — membership is explicit (backends
+        # v2 phase 4), a rename must not regroup the backend by its URL
+        row = store.backend_host_of(oname, otype)
+        store.delete_backend(oname, otype)      # the row stays (rows persist when empty)
         if oname != name:
             renamed = store.rename_backend_references(oname, name)   # re-point aliases
-    store.upsert_backend(b)
+    if row is not None and store.backend_host_of(name, new_type) is not None:
+        row = None                 # a taken identity is refused above; never raise here
+    store.upsert_backend(b, host_row=row)
     _apply_backends()
     if renamed:
         _apply_chat_aliases()              # chat aliases changed → rebind the router
@@ -3657,7 +3669,8 @@ async def _refuse_backend(msg: str, b: dict, f: dict, orig: str) -> HTMLResponse
         typed = (f.get(src, "") or "").strip()
         if typed:
             shown[key] = typed                  # the bad value too — the reason names it
-    hosts = sorted({x["host"] for x in _gateway_info().get("backends", []) if x.get("host")})
+    hosts = sorted({x.get("host_key") or x["host"] for x in _gateway_info().get("backends", [])
+                    if x.get("host")})                 # see _backends_view
     form = _backend_form(shown, hosts, orig_id=orig, err=msg, raw=f)
     return await _backends_view({"edit": orig} if orig else {"new": "1"}, detail=form, status=400)
 

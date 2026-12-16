@@ -48,6 +48,7 @@ finally:
     del _tmp
 
 URL = "https://account.invalid"
+CAP_KEYS = ("max_concurrent", "parallel_facets", "discovery_interval_s")   # phase-3 host keys
 
 
 def _facet(name, kind="openai", cap=None, url=URL, **extra):
@@ -251,7 +252,9 @@ class WithoutHostSettings(_RuntimeCase):
             store.delete_backend(f["name"], f["type"])
         main.config_backends = [dict(f) for f in facets]
         main.rebuild_backends()
-        self.assertEqual(main.host_rows, {})
+        # phase 4: the emptied row persists, but no backend belongs to it any more
+        self.assertEqual(main.backend_host_row, {})
+        self.assertEqual([r["bids"] for r in main.host_rows.values()], [[]])
         self.assertEqual(run([self.live(f) for f in facets]), stored)
 
     def test_inactive_store_loads_no_host_rows(self):
@@ -288,7 +291,7 @@ class HostFieldsStore(_StoreCase):
             store.set_backend_host_fields("nope", {"max_concurrent": 1})
         store.set_backend_host_fields("box", {"max_concurrent": 2, "parallel_facets": False,
                                               "discovery_interval_s": 12.5})
-        self.assertEqual({k: store.get_backend_host("box").get(k) for k in store.HOST_FIELDS},
+        self.assertEqual({k: store.get_backend_host("box").get(k) for k in CAP_KEYS},
                          {"max_concurrent": 2, "parallel_facets": False,
                           "discovery_interval_s": 12.5})
         store.set_backend_host_fields("box", {"max_concurrent": None})
@@ -305,16 +308,20 @@ class HostFieldsStore(_StoreCase):
 
         def host_keys(name):
             r = store.get_backend_host(name)
-            return {k: r[k] for k in store.HOST_FIELDS if k in r}
+            return {k: r[k] for k in CAP_KEYS if k in r}
         store.upsert_backend(_facet("box", url="http://10.0.0.5:8081/v1", cap=1))   # same host
         self.assertEqual(host_keys("box"), keys)
         store.delete_backend("box", "tts")
         self.assertEqual(host_keys("box"), keys)
-        store.upsert_backend(_facet("box", "comfyui", url="http://10.0.0.9:8188"))  # moves away
+        # phase 4: a URL edit no longer moves a facet — move_facet does
+        store.upsert_backend(_facet("box", "comfyui", url="http://10.0.0.9:8188"))
+        self.assertEqual(self.row_of("box", "comfyui")["name"], "box")
+        store.create_backend_host("other")
+        store.move_facet("box", "comfyui", "other")
         self.assertEqual(host_keys("box"), keys)
         moved = self.row_of("box", "comfyui")
         self.assertNotEqual(moved["name"], "box")
-        self.assertEqual({k: moved[k] for k in store.HOST_FIELDS if k in moved}, {})
+        self.assertEqual({k: moved[k] for k in CAP_KEYS if k in moved}, {})
         self.assertEqual([r["name"] for r in store.list_backend_hosts()
                           if r["name"] == "box"], ["box"])
         self.assertEqual(store.list_backend_hosts()[0].get("max_concurrent"), 2)

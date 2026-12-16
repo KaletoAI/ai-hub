@@ -201,6 +201,7 @@ def init(db_path: str = "store.db") -> None:
         """)
     migrate_backends_v2()
     migrate_concurrency_groups()
+    migrate_host_settings()
     _active = True
     logger.info(f"store: generation aliases at {_DB_PATH}")
 
@@ -395,12 +396,16 @@ def set_alias_guide(cands: list, guide: str, prompt_template: str) -> None:
 # always see/store plaintext while the DB never holds it.
 #
 # Storage (backends v2): table `backends_v2`, ONE row per physical host
-#   {"name", "address", "group_key", "facets": [<flat backend dict>, ...]}
+#   {"name", "address", "group_key", "facets": [<flat backend dict>, ...], <HOST_FIELDS>?}
 # where each facet is a VERBATIM flat backend dict (routing name + type unchanged,
-# api_key encrypted). The flat facade below (list/get/upsert/delete_backend) keeps
-# its old signatures and results; main/admin see no difference. The old table
-# `backends` is the rollback copy: filled by the one-time migration's source and,
-# while _DUAL_WRITE_LEGACY is on, kept equal by every facade write.
+# api_key encrypted). The row is the authoritative "backend" (phase 4): a facet is in a
+# row because it was PUT there (upsert_backend(host_row=…), move_facet), never because
+# of its URL; rows persist when empty and go only by delete_backend_host. `group_key`
+# stays on a row solely as the legacy matching key for a NEW facet saved without
+# host_row (old console, hostctl). The flat facade (list/get/upsert/delete_backend)
+# keeps its old signatures and results. The old table `backends` is the rollback
+# copy: filled by the one-time migration's source and, while _DUAL_WRITE_LEGACY is on,
+# kept equal by every facade write.
 
 # Dual-write every facade change into the legacy `backends` table too, so a rollback
 # to the pre-v2 code finds current data. REMOVE after backends v2 is accepted.
@@ -549,28 +554,40 @@ def get_backend(name: str, btype: str = "openai") -> Optional[dict]:
     return None
 
 
-def upsert_backend(backend: dict) -> None:
-    """Insert/replace the facet (name, type). Same host → replaced in place; another
-    host (`host` or URL edited) → moved to that host's row (created if needed), and a
-    row left without facets is deleted."""
+def _legacy_dest(rows: list, gkey: str) -> Optional[dict]:
+    """The row a facet arriving WITHOUT `host_row` joins: the first row (by name) whose
+    legacy matching key `group_key` equals the facet's backend_group_key."""
+    return next((r for r in rows if gkey and r.get("group_key") == gkey), None)
+
+
+def upsert_backend(backend: dict, host_row: Optional[str] = None) -> None:
+    """Insert/replace the facet (name, type). Membership is EXPLICIT (backends v2
+    phase 4): an EXISTING facet is updated in place in its row, whatever `host`/URL
+    it now carries (move_facet moves it). A NEW facet goes into the row `host_row`
+    (ValueError, nothing written, if that row does not exist); without one the legacy
+    rule applies — the row whose `group_key` matches its backend_group_key, else a new
+    row — which the old console and hostctl-driven saves rely on. `host_row` for an
+    existing facet must name its current row (ValueError otherwise). No row is ever
+    deleted here."""
     key = (backend["name"], backend.get("type", "openai"))
     fac = _enc_facet(backend)
     gkey = backend_group_key(backend)
     with _wconn() as c:
         rows = _v2_rows(c)
         cur = next((r for r in rows if any(_facet_key(f) == key for f in r["facets"])), None)
-        if cur is not None and cur.get("group_key") == gkey:
+        if cur is not None:
+            if host_row is not None and host_row != cur["name"]:
+                raise ValueError(f"backend {key[1]}:{key[0]} is in host {cur['name']!r}, "
+                                 f"not {host_row!r} — move_facet moves it")
             cur["facets"] = [fac if _facet_key(f) == key else f for f in cur["facets"]]
             _v2_put(c, cur)
         else:
-            if cur is not None:
-                cur["facets"] = [f for f in cur["facets"] if _facet_key(f) != key]
-                if cur["facets"]:
-                    _v2_put(c, cur)
-                else:
-                    _v2_drop(c, cur["name"])
-                    rows = [r for r in rows if r is not cur]
-            dest = next((r for r in rows if r.get("group_key") == gkey and r is not cur), None)
+            if host_row is not None:
+                dest = next((r for r in rows if r["name"] == host_row), None)
+                if dest is None:
+                    raise ValueError(f"no backend host named {host_row!r}")
+            else:
+                dest = _legacy_dest(rows, gkey)
             if dest is not None:
                 dest["facets"].append(fac)
                 _v2_put(c, dest)
@@ -581,18 +598,115 @@ def upsert_backend(backend: dict) -> None:
 
 
 def delete_backend(name: str, btype: str = "openai") -> None:
+    """Remove one facet. Its row stays, also when it is left empty (rows persist —
+    the old console's delete of a host's last backend leaves an empty row, on purpose)."""
     with _wconn() as c:
         for r in _v2_rows(c):
             kept = [f for f in r["facets"] if _facet_key(f) != (name, btype)]
             if len(kept) == len(r["facets"]):
                 continue
-            if kept:
-                r["facets"] = kept
-                _v2_put(c, r)
-            else:
-                _v2_drop(c, r["name"])
+            r["facets"] = kept
+            _v2_put(c, r)
         if _DUAL_WRITE_LEGACY:
             c.execute("DELETE FROM backends WHERE name=? AND type=?", (name, btype))
+
+
+def backend_host_of(name: str, btype: str = "openai") -> Optional[str]:
+    """The name of the row the facet (name, type) is in, None when there is none."""
+    with _conn() as c:
+        rows = _v2_rows(c)
+    for r in rows:
+        if any(_facet_key(f) == (name, btype) for f in r.get("facets") or ()):
+            return r["name"]
+    return None
+
+
+def _row_name_ok(name) -> str:
+    n = str(name or "").strip() if isinstance(name, str) else ""
+    if not n:
+        raise ValueError("a backend host needs a name")
+    return n
+
+
+def create_backend_host(name: str, address: str = "") -> None:
+    """A new EMPTY row. Unique name (ValueError on a clash or a blank name). Its
+    `group_key` is empty: a facet joins it only explicitly (host_row / move_facet)."""
+    name = _row_name_ok(name)
+    if not isinstance(address, str):
+        raise ValueError("address must be a string")
+    with _wconn() as c:
+        if c.execute("SELECT 1 FROM backends_v2 WHERE name=?", (name,)).fetchone():
+            raise ValueError(f"a backend host named {name!r} already exists")
+        _v2_put(c, {"name": name, "address": address.strip(), "group_key": "", "facets": []})
+
+
+def rename_backend_host(old: str, new: str) -> None:
+    """Rename a row (facets and host keys go with it). ValueError: unknown `old`, a
+    blank or taken `new`, or a managed host's row renamed to anything but the managed
+    host's name (the old console pairs them by name)."""
+    new = _row_name_ok(new)
+    with _wconn() as c:
+        r = c.execute("SELECT json FROM backends_v2 WHERE name=?", (old,)).fetchone()
+        if r is None:
+            raise ValueError(f"no backend host named {old!r}")
+        if new == old:
+            return
+        if c.execute("SELECT 1 FROM backends_v2 WHERE name=?", (new,)).fetchone():
+            raise ValueError(f"a backend host named {new!r} already exists")
+        row = json.loads(r["json"])
+        if row.get("managed") and row["managed"] != new:
+            raise ValueError(f"backend host {old!r} is managed host {row['managed']!r} — "
+                             "its name follows the managed host")
+        before = _legacy_host_key(row)
+        _v2_drop(c, old)
+        row["name"] = new
+        _v2_put(c, row)
+        _sync_legacy_hosts(c, {before, _legacy_host_key(row)})
+
+
+def delete_backend_host(name: str) -> list:
+    """Delete a row AND its facets (dual-written to the legacy table) → the removed
+    facets' ids `type:name`, so the caller can clean their references. ValueError for
+    an unknown row or a managed host's row (delete the managed host first: its row is
+    its link to the policy settings)."""
+    with _wconn() as c:
+        r = c.execute("SELECT json FROM backends_v2 WHERE name=?", (name,)).fetchone()
+        if r is None:
+            raise ValueError(f"no backend host named {name!r}")
+        row = json.loads(r["json"])
+        if row.get("managed"):
+            raise ValueError(f"backend host {name!r} is managed host {row['managed']!r} — "
+                             "delete the managed host first")
+        _v2_drop(c, name)
+        gone = [f"{t}:{n}" for n, t in sorted(_facet_key(f) for f in row.get("facets") or ())]
+        if _DUAL_WRITE_LEGACY:
+            for f in row.get("facets") or ():
+                n, t = _facet_key(f)
+                c.execute("DELETE FROM backends WHERE name=? AND type=?", (n, t))
+        _sync_legacy_hosts(c, {_legacy_host_key(row)})
+    return gone
+
+
+def move_facet(name: str, btype: str, to_row: str) -> None:
+    """Move the facet (name, type) into row `to_row`, unchanged (its `host` FIELD —
+    the managed-host attachment — is not touched). Host keys stay with their rows.
+    ValueError for an unknown facet or row; a no-op when it is already there."""
+    with _wconn() as c:
+        rows = _v2_rows(c)
+        dest = next((r for r in rows if r["name"] == to_row), None)
+        if dest is None:
+            raise ValueError(f"no backend host named {to_row!r}")
+        cur = next((r for r in rows if any(_facet_key(f) == (name, btype)
+                                           for f in r["facets"])), None)
+        if cur is None:
+            raise ValueError(f"no backend {btype}:{name}")
+        if cur is dest:
+            return
+        fac = next(f for f in cur["facets"] if _facet_key(f) == (name, btype))
+        cur["facets"] = [f for f in cur["facets"] if _facet_key(f) != (name, btype)]
+        dest["facets"].append(fac)
+        _v2_put(c, cur)
+        _v2_put(c, dest)
 
 
 def list_backend_hosts() -> list:
@@ -601,6 +715,16 @@ def list_backend_hosts() -> list:
         rows = _v2_rows(c)
     for r in rows:
         r["facets"] = [_dec_facet(f) for f in r.get("facets") or ()]
+    return rows
+
+
+def backend_host_summaries() -> list:
+    """Every row by name with its facets as ids `type:name` only — nothing decrypted;
+    for lookups (managed-host name checks) that need no facet data."""
+    with _conn() as c:
+        rows = _v2_rows(c)
+    for r in rows:
+        r["facets"] = [f"{t}:{n}" for n, t in sorted(_facet_key(f) for f in r.get("facets") or ())]
     return rows
 
 
@@ -613,34 +737,93 @@ def get_backend_host(name: str) -> Optional[dict]:
     return r
 
 
-# Host-level settings (backends v2, phase 3): optional keys on the v2 ROW, never on a
-# facet — they describe the machine/account, so a facet moved to another row leaves
-# them behind. Every facade write above rewrites the whole row dict it loaded, so these
-# keys survive upserts, deletes and moves; a row dropped for lack of facets takes them
-# along. main.rebuild_backends reads them into its own maps (never onto the flat
-# backend dicts, which are what a save writes back).
+# Host-level settings: optional keys on the v2 ROW, never on a facet — they describe
+# the machine/account, so a facet moved to another row leaves them behind. Every facade
+# write rewrites the whole row dict it loaded, so these keys survive upserts, deletes
+# and moves; rows are never deleted implicitly (phase 4), only by delete_backend_host.
+# main.rebuild_backends reads them into its own maps (never onto the flat backend
+# dicts, which are what a save writes back).
 #   max_concurrent       int > 0  — cap on the SUM of in-flight work over all facets
 #   parallel_facets      bool     — False: one facet working makes every other busy
 #                                   (absent = True)
 #   discovery_interval_s number>0 — default for facets without their own
-HOST_FIELDS = ("max_concurrent", "parallel_facets", "discovery_interval_s")
+#   address              str      — the box's address (display; the first URL host)
+#   label                str      — display label ("Evo-X2"), was settings "hosts"
+#   <HOST_FLAG_FIELDS>   bool     — the GPU-policy flags (absent = the default from
+#                                   scheduler.HOST_FLAGS; store stays dependency-free,
+#                                   test_backend_rows pins the two lists equal)
+#   managed              str      — the managed_hosts entry this row IS (absent = none)
+HOST_FLAG_FIELDS = ("avoid_llm_during_media", "comfy_free_before_job",
+                    "comfy_free_after_job", "llm_unload_before_media")
+HOST_META_FIELDS = ("label",) + HOST_FLAG_FIELDS     # what settings "hosts" used to hold
+HOST_FIELDS = (("max_concurrent", "parallel_facets", "discovery_interval_s", "address")
+               + HOST_META_FIELDS + ("managed",))
 
 
 def _valid_host_field(key: str, value) -> bool:
     if key == "max_concurrent":
         return isinstance(value, int) and not isinstance(value, bool) and value > 0
-    if key == "parallel_facets":
+    if key == "parallel_facets" or key in HOST_FLAG_FIELDS:
         return isinstance(value, bool)
     if key == "discovery_interval_s":
         return (isinstance(value, (int, float)) and not isinstance(value, bool)
                 and value > 0 and value != float("inf"))
+    if key in ("address", "label"):
+        return isinstance(value, str)
+    if key == "managed":
+        return isinstance(value, str) and bool(value.strip())
     return False
+
+
+def host_meta(row: Optional[dict]) -> dict:
+    """The label + policy flags of a row — the shape one settings "hosts" entry had."""
+    return {k: row[k] for k in HOST_META_FIELDS if row and k in row}
+
+
+def _legacy_host_key(row: dict) -> str:
+    """The key a row's label/flags have in the legacy settings "hosts" rollback copy:
+    its group_key (the old host string), else its name."""
+    return str(row.get("group_key") or row["name"])
+
+
+def _settings_get(c, key: str):
+    r = c.execute("SELECT value_json FROM settings WHERE key=?", (key,)).fetchone()
+    return None if r is None else json.loads(r["value_json"])
+
+
+def _settings_put(c, key: str, value) -> None:
+    c.execute("INSERT INTO settings (key, value_json, updated) VALUES (?,?,?) "
+              "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, "
+              "updated=excluded.updated", (key, json.dumps(value), int(time.time())))
+
+
+def _sync_legacy_hosts(c, keys) -> None:
+    """Keep the legacy settings "hosts" (rollback copy, keyed by the OLD host string)
+    equal to the rows for `keys`, in the caller's transaction, while
+    _DUAL_WRITE_LEGACY is on. Keys no row owns are left exactly as they are."""
+    if not _DUAL_WRITE_LEGACY:
+        return
+    raw = _settings_get(c, "hosts")
+    m = dict(raw) if isinstance(raw, dict) else {}
+    before = dict(m)
+    rows = _v2_rows(c)
+    for k in keys:
+        src = next((r for r in rows if _legacy_host_key(r) == k), None)
+        if src is None:
+            continue
+        meta = host_meta(src)
+        if meta:
+            m[k] = meta
+        else:
+            m.pop(k, None)
+    if m != before:
+        _settings_put(c, "hosts", m)
 
 
 def set_backend_host_fields(name: str, fields: dict) -> None:
     """Set/remove host-level keys on the v2 row `name`: a None value removes the key.
-    Refuses (ValueError, nothing written) an unknown key, an invalid value or a row
-    that does not exist."""
+    Refuses (ValueError, nothing written) an unknown key, an invalid value, a row that
+    does not exist, or `managed` naming a managed host another row already is."""
     unknown = sorted(set(fields) - set(HOST_FIELDS))
     if unknown:
         raise ValueError(f"unknown backend host field(s): {', '.join(map(str, unknown))}")
@@ -648,16 +831,106 @@ def set_backend_host_fields(name: str, fields: dict) -> None:
         if v is not None and not _valid_host_field(k, v):
             raise ValueError(f"invalid value for backend host field {k}: {v!r}")
     with _wconn() as c:
-        r = c.execute("SELECT json FROM backends_v2 WHERE name=?", (name,)).fetchone()
-        if r is None:
+        rows = _v2_rows(c)
+        row = next((r for r in rows if r["name"] == name), None)
+        if row is None:
             raise ValueError(f"no backend host named {name!r}")
-        row = json.loads(r["json"])
+        m = fields.get("managed")
+        if m is not None and any(r.get("managed") == m.strip() and r["name"] != name
+                                 for r in rows):
+            raise ValueError(f"managed host {m!r} already is another backend host")
         for k, v in fields.items():
             if v is None:
-                row.pop(k, None)
+                if k == "address":
+                    row[k] = ""                  # every row carries an address
+                else:
+                    row.pop(k, None)
             else:
-                row[k] = v
+                row[k] = v.strip() if k in ("address", "managed") else v
         _v2_put(c, row)
+        if set(fields) & set(HOST_META_FIELDS):
+            _sync_legacy_hosts(c, {_legacy_host_key(row)})
+
+
+def _link_managed_row(c, rows: list, name: str) -> None:
+    """Make sure one row IS managed host `name` (in the caller's transaction): a row
+    already linked stays; else the first unlinked row whose group_key equals the name is
+    linked and renamed to it when that name is free; else a new EMPTY row is made (its
+    group_key = the name, so a backend attached later by its `host` field joins it by
+    the legacy rule; a taken name gets -2, -3 … and a warning). Returns a row it had to
+    rename or suffix as {"row": …, "note": …}, else None."""
+    if any(r.get("managed") == name for r in rows):
+        return
+    taken = {r["name"] for r in rows}
+    cand = next((r for r in rows if r.get("group_key") == name and not r.get("managed")),
+                None)
+    if cand is not None:
+        cand["managed"] = name
+        if cand["name"] != name and name not in taken:
+            _v2_drop(c, cand["name"])
+            cand["name"] = name
+        _v2_put(c, cand)
+        return
+    new, n = name, 2
+    while new in taken:
+        new = f"{name}-{n}"
+        n += 1
+    gk = name if not any(r.get("group_key") == name for r in rows) else ""
+    row = {"name": new, "address": "", "group_key": gk, "facets": [], "managed": name}
+    _v2_put(c, row)
+    rows.append(row)
+    if new != name:
+        logger.warning(f"store: managed host {name!r} got backend host {new!r} — "
+                       f"the name {name!r} is another backend host's")
+
+
+_HOSTS_MARKER = "host_settings_migrated"
+
+
+def migrate_host_settings() -> bool:
+    """One-time move of the per-host settings onto the v2 rows (backends v2 phase 4).
+    Each entry of settings "hosts" whose key equals a row's `group_key` (the old host
+    string) is copied onto that row (label + the policy flags; invalid values skipped);
+    entries matching no row are dropped with ONE log line naming them. Every managed
+    host is linked to a row (_link_managed_row). While _DUAL_WRITE_LEGACY is on the
+    "hosts" setting stays as it is (rollback copy), else it is removed. Idempotent
+    (settings marker), one transaction, runs after migrate_backends_v2. True when it ran."""
+    dropped: list = []
+    with _wconn() as c:
+        if c.execute("SELECT 1 FROM settings WHERE key=?", (_HOSTS_MARKER,)).fetchone():
+            return False
+        if not _v2_migrated(c):
+            return False
+        rows = _v2_rows(c)
+        hosts = _settings_get(c, "hosts")
+        hosts = hosts if isinstance(hosts, dict) else {}
+        for key in sorted(hosts, key=str):
+            entry = hosts[key]
+            row = next((r for r in rows if r.get("group_key") == key), None)
+            if row is None:
+                dropped.append(str(key))
+                continue
+            if not isinstance(entry, dict):
+                continue
+            for k in HOST_META_FIELDS:
+                v = entry.get(k)
+                if k == "label" and isinstance(v, str):
+                    v = v.strip()
+                    if not v:
+                        continue
+                if v is not None and _valid_host_field(k, v):
+                    row[k] = v
+            _v2_put(c, row)
+        mh = _settings_get(c, _MANAGED_HOSTS_KEY)
+        for name in sorted(mh if isinstance(mh, dict) else {}, key=str):
+            _link_managed_row(c, rows, str(name))
+        if not _DUAL_WRITE_LEGACY:
+            c.execute("DELETE FROM settings WHERE key='hosts'")
+        _settings_put(c, _HOSTS_MARKER, int(time.time()))
+    if dropped:
+        logger.warning("store: host settings without a backend host dropped: "
+                       + ", ".join(dropped))
+    return True
 
 
 _CG_MARKER = "concurrency_group_migrated"
@@ -944,7 +1217,8 @@ PROVIDER_TOKEN_PREFIX = "provider_token_"
 # every "all settings" reader (the Server tab, the startup overlay) would parse and hold
 # them for nothing.
 _BULK_SETTINGS = {"modelsrc_sha", "runpod_probe", "runpod_volumes", "runpod_volume_state",
-                  "power_state", "backends_v2_migrated", "concurrency_group_migrated"}
+                  "power_state", "backends_v2_migrated", "concurrency_group_migrated",
+                  "host_settings_migrated"}
 
 
 def _is_secret(key: str) -> bool:
@@ -1170,24 +1444,47 @@ def set_voice_entry(name: str, entry) -> None:
 
 
 # ── Hosts (physical boxes backends run on) ─────────────────────────────────────
-# Backends group by host (explicit `host` field on the backend, else URL IP —
-# derived in main.backend_host). This map holds the per-host extras: a display
-# label now, the shared-GPU coordination flags later (host-coordination plan).
+# Since backends v2 phase 4 a host IS a v2 row and its label + GPU-policy flags live
+# ON the row (HOST_META_FIELDS; migrate_host_settings moved settings "hosts" there).
+# get_hosts/set_host are a thin facade over the rows, keyed by ROW NAME, kept only for
+# the old console's Hosts panel — they go away with that panel. The legacy settings
+# "hosts" is the rollback copy while _DUAL_WRITE_LEGACY is on (_sync_legacy_hosts).
 
 def get_hosts() -> dict:
-    return get_setting("hosts") or {}
+    """{row name: {label?, <flags>?}} for every row that carries any of them."""
+    with _conn() as c:
+        rows = _v2_rows(c)
+    return {r["name"]: m for r in rows for m in (host_meta(r),) if m}
 
 
 def set_host(name: str, entry) -> None:
-    """Upsert (dict) or delete (None/empty) one host entry."""
-    m = get_hosts()
-    if entry:
-        m[name] = entry
-    elif name in m:
-        del m[name]
-    else:
-        return
-    set_settings({"hosts": m})
+    """Replace (dict) or clear (None/empty) the label + flags of row `name`. Keys
+    other than HOST_META_FIELDS, and invalid values, are dropped (logged). A row that
+    does not exist is created EMPTY for a non-empty entry (group_key = the name unless
+    another row has that key) — the old panel could key a host nobody runs on."""
+    meta: dict = {}
+    for k, v in (entry or {}).items():
+        if k == "label" and isinstance(v, str):
+            v = v.strip()
+            if not v:
+                continue
+        if k in HOST_META_FIELDS and _valid_host_field(k, v):
+            meta[k] = v
+        else:
+            logger.warning(f"store: host {name!r}: {k!r} is no valid host setting — dropped")
+    with _wconn() as c:
+        rows = _v2_rows(c)
+        row = next((r for r in rows if r["name"] == name), None)
+        if row is None:
+            if not meta:
+                return
+            gk = name if not any(r.get("group_key") == name for r in rows) else ""
+            row = {"name": name, "address": "", "group_key": gk, "facets": []}
+        for k in HOST_META_FIELDS:
+            row.pop(k, None)
+        row.update(meta)
+        _v2_put(c, row)
+        _sync_legacy_hosts(c, {_legacy_host_key(row)})
 
 
 # ── Managed hosts (machines the gateway starts and stops: hostctl.py) ───────────
@@ -1228,18 +1525,28 @@ def get_managed_hosts() -> dict:
 def set_managed_host(name: str, entry) -> None:
     """Upsert (dict) or delete (None) one managed host. An `api_key` in the entry is
     DROPPED: the token belongs to the provider (`set_provider_token`) — a per-host copy
-    would be a second secret to keep in sync, and one nobody shows any more."""
-    raw = get_setting(_MANAGED_HOSTS_KEY)
-    m = dict(raw) if isinstance(raw, dict) else {}
-    if entry is None:
-        if name not in m:
-            return
-        del m[name]
-    else:
-        e = json.loads(json.dumps(entry))
-        e.pop("api_key", None)
-        m[str(name)] = e
-    set_settings({_MANAGED_HOSTS_KEY: m})
+    would be a second secret to keep in sync, and one nobody shows any more.
+    Backends v2 phase 4, same transaction: an upsert makes sure a row IS this managed
+    host (_link_managed_row); a delete clears `managed` on its row — the row and its
+    facets stay."""
+    with _wconn() as c:
+        raw = _settings_get(c, _MANAGED_HOSTS_KEY)
+        m = dict(raw) if isinstance(raw, dict) else {}
+        rows = _v2_rows(c)
+        if entry is None:
+            for r in rows:
+                if r.get("managed") == name:
+                    r.pop("managed")
+                    _v2_put(c, r)
+            if name not in m:
+                return
+            del m[name]
+        else:
+            e = json.loads(json.dumps(entry))
+            e.pop("api_key", None)
+            m[str(name)] = e
+            _link_managed_row(c, rows, str(name))
+        _settings_put(c, _MANAGED_HOSTS_KEY, m)
 
 
 def get_provider_token(kind: str) -> str:
