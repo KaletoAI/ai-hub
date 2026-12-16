@@ -137,9 +137,6 @@ backends:
     # stream_reasoning_as_content: ["gemma-4*"]   # model globs whose streamed `reasoning`
     #                                   # deltas are relabelled `content` (LocalAI marks
     #                                   # every delta as reasoning after a thinking marker)
-    # prompt_cache: true                # keep Claude Code's `cache_control` breakpoints
-    #                                   # when translating /v1/messages for this chat
-    #                                   # backend (OpenRouter → Anthropic/Gemini models)
 
   - name: local-cpu
     url: http://192.168.1.11:8080

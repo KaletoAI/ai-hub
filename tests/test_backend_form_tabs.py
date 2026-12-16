@@ -57,7 +57,7 @@ FULL = {
     "name": "b1", "url": "http://x:8188", "host": "gpu1", "paid": True,
     "max_concurrent": 2, "api_key": "sek", "models_allow": "gpt-*, claude-*",
     "models_deny": "*-embed, *:free", "chat_only": True, "serverless_only": True,
-    "local": True, "prompt_cache": True, "model_context": "glm-*=32768",
+    "local": True, "model_context": "glm-*=32768",
     "comfy_input_dir": "/i", "auto_restart": True,
     "restart_cooldown_s": 600, "stuck_after_s": 90, "self_retries": 1,
     "max_wait": 600, "poll_interval": 1.5, "auth_mode": "api_key",
@@ -261,7 +261,7 @@ class PanesAndTabs(unittest.TestCase):
         for t in TYPES:
             html = _render(t, True)
             self.assertEqual(html.count('class="bpane"'), 4, t)
-            for key in ("auth_mode", "models", "prompt_cache",
+            for key in ("auth_mode", "models",
                         "cloud_max_wait", "self_retries", "chat_only"):
                 self.assertIn(f'name="{key}"', html, f"{t}: {key} missing entirely")
 

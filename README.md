@@ -823,13 +823,16 @@ a long session cheap — without them the whole context is billed again every tu
 - **Passthrough** (`type: anthropic`): the request body reaches Anthropic
   byte-for-byte, with the alias resolved to the real model id as the only change.
   Breakpoints, thinking signatures and tool streaming all survive.
-- **Translated** (`type: openai`): breakpoints are dropped by default, because a
-  chat backend has no field for them. That costs nothing for local models (no
-  token billing) or OpenAI models (they cache automatically) — but it *does* cost
-  money on **OpenRouter**, which forwards `cache_control` to Anthropic and Gemini
-  models. Set `prompt_cache: true` on such a backend and the breakpoints are
-  carried into the translated body. It stays opt-in because they turn a message
-  into a content-part list, which a strict server may reject.
+- **Translated** (`type: openai` and the other chat backends): the breakpoints
+  are kept automatically for a backend with a **public** URL — **OpenRouter**
+  forwards `cache_control` to Anthropic and Gemini models, and without it the
+  whole context is billed again every turn — and dropped for a **LAN** backend
+  (local models have no token billing). Kept breakpoints turn a message into a
+  content-part list, which a strict server may reject with `400`: the gateway then
+  retries that request once without them on the same backend, and if that
+  succeeds it remembers the backend (logged once as a warning, forgotten on
+  restart) and sends it plain from then on. There is nothing to configure; an old
+  `prompt_cache` key on a backend is ignored.
 
 `POST /v1/messages/count_tokens` is passed through to Anthropic and answered from
 an estimate for chat backends (they have no such endpoint).
@@ -2847,7 +2850,7 @@ session cookie is marked `Secure`. Tabs:
 | Tab | What |
 |---|---|
 | **Dashboard** | live per-backend status (a down backend names its cause) + in-flight, a **backend faults · 24h** card, column and panel (see [Backend fault log](#backend-fault-log)), parked calls, media-job counts/recent, recent LLM calls |
-| **Backends** | add/edit/remove backends (LLM, ComfyUI, Meshy, Tripo), incl. the `paid` cost tier; the editor is split into **General** (name, type, url, host, cost tier, concurrency, credential — never shown again once stored: blank keeps it, *clear* removes it), **Models** (whitelist/blacklist, discovery filters, bare-id listing, context windows), **Behavior** (prompt-cache passthrough, sampling defaults, self-retries) and one tab named after the type (**ComfyUI** / **Cloud task API** / **Anthropic**); the **Hosts · GPU policy** panel below the list edits the per-box VRAM flags (see [Hosts & VRAM policy](#hosts--vram-policy)); the **Managed hosts** section below the list adds a rented GPU machine (the setup guide — step 1 links to **Server → API Keys** for the provider token — then **+ Managed host**: name, **Provider**, what to rent) and carries one lifecycle card per host (a what-Start-needs checklist, Start/Stop, *+ ComfyUI / + OpenAI-compatible service on this host*, costs, service table with Restart / Re-run setup, model sync, log) — per-host things only: a line points to **Server → Models** for the LAN model source and the model-sync catalog; a backend attaches through the **managed host** select in its General tab (see [Managed hosts](#managed-hosts-thunder-compute-runpod-later)) |
+| **Backends** | add/edit/remove backends (LLM, ComfyUI, Meshy, Tripo), incl. the `paid` cost tier; the editor is split into **General** (name, type, url, host, cost tier, concurrency, credential — never shown again once stored: blank keeps it, *clear* removes it), **Models** (whitelist/blacklist, discovery filters, bare-id listing, context windows), **Behavior** (sampling defaults, self-retries) and one tab named after the type (**ComfyUI** / **Cloud task API** / **Anthropic**); the **Hosts · GPU policy** panel below the list edits the per-box VRAM flags (see [Hosts & VRAM policy](#hosts--vram-policy)); the **Managed hosts** section below the list adds a rented GPU machine (the setup guide — step 1 links to **Server → API Keys** for the provider token — then **+ Managed host**: name, **Provider**, what to rent) and carries one lifecycle card per host (a what-Start-needs checklist, Start/Stop, *+ ComfyUI / + OpenAI-compatible service on this host*, costs, service table with Restart / Re-run setup, model sync, log) — per-host things only: a line points to **Server → Models** for the LAN model source and the model-sync catalog; a backend attaches through the **managed host** select in its General tab (see [Managed hosts](#managed-hosts-thunder-compute-runpod-later)) |
 | **Input & Routing** | sub-tabs **Input** (what clients can call — chat aliases, generation models, endpoints), **LLM models**, **Image models**, **LoRAs** — all searchable |
 | **Aliases** | sub-tabs **Chat** and **Media** — the alias list on the left; with nothing picked the right column is the LIVE overview (chat: alias → backend · model · status + alias/model collisions; media: alias → backends, or pick a backend to see everything mapped onto it); pick an alias for its editor. Chat editor: per-alias `park_s`, reasoning/voice/sampling defaults, backends — plus that alias's live routes. Media editor: register a ComfyUI workflow, wire its node mapping, pin values (a cloud alias — Meshy, Tripo — needs no workflow: one schema-driven editor renders its endpoint + option defaults instead). Old `/ui/mapping?…` and `/ui/routing?sub=chat|gen` links redirect here. |
 | **Reasoning** | the normalized-thinking rule list (model glob × backend set → adapter) + test resolver |

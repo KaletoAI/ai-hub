@@ -31,7 +31,8 @@ rebinds config globals, `refresh_backend()` populates discovery ones, and
 of a backend whose settings did not change and handing a changed one's runtime state
 to its replacement (`adapter.adopt_state`: ComfyUI's restart cooldown, the running
 jobs' prompt registry, and while the URL holds the slot-type cache and watchdog; a
-cloud adapter's balance while url+key hold). Rebuilding everything on every save reset
+cloud adapter's balance while url+key hold; a chat adapter's learned "rejects
+`cache_control`" verdict while the URL holds). Rebuilding everything on every save reset
 the auto-restart cooldown and orphaned the prompts of running jobs. A save that lands
 while a discovery poll is in flight: `refresh_backend` hands what the poll wrote onto
 the replaced instance to the current one (`adopt_discovery`, same URL/account rules)
@@ -131,6 +132,26 @@ incl. cache reads, else every subscription call books 0 tokens). The same
 `OpenAIAdapter` also serves `/v1/messages` for chat backends by calling
 `anthropic_bridge` in both directions, which is what lets ONE alias hold an
 Anthropic backend AND an OpenRouter model with normal failover between them.
+**Prompt-cache breakpoints on the bridge are automatic** (`keeps_cache_control`;
+the per-backend `prompt_cache` checkbox is gone and a stored value is ignored):
+kept for a public URL (OpenRouter forwards them to Anthropic/Gemini models — dropped,
+the whole context is billed at full price every turn, silently), dropped for a LAN
+URL (`is_lan_url`: no token billing) and dropped for a backend LEARNED to reject
+them. Learning: when the translated body really carries a breakpoint,
+`_dispatch_messages` hands the dispatch a lazy `NormalizedRequest.cache_fallback`
+(the same messages without them); `_dispatch_once` / `_dispatch_stream` answer an
+upstream **400** — known at stream OPEN, before any byte reaches the client — with
+ONE retry on the same backend, same in-flight slot, same `_Call`: the body is
+re-derived through `_payload` (sampling/reasoning as on the first attempt) and
+`_encode`d once, and the call log gets ONE row with the retry's status and the body
+sent last (the elapsed time covers both attempts). Only a retry answering < 400
+sets `_rejects_cache_control` (one WARNING per adapter): a second 400 had another
+cause, and a 429/5xx proves nothing — learning from it would switch caching off
+until restart. Any other status, or a body without breakpoints, is never retried;
+the 400 never triggers failover. The verdict is memory-only (a restart re-learns it
+with one extra 400) and survives a settings save via `adopt_state` (URL unchanged;
+composite accounts pass it on to their `_text` adapter). An `anthropic` backend
+never enters this path. `test_prompt_cache_auto.py`.
 `_client_credential` separates gateway auth from a Claude Code seat login:
 `x-ai-hub-key: Bearer <gateway key>` wins over Authorization/x-api-key, including
 an empty/invalid separate header (never fall back to a different identity).
@@ -1862,8 +1883,9 @@ no `main`/`adapters` imports): `messages_to_chat` / `chat_to_messages` /
 `messages_stream` (chat SSE → Anthropic SSE) / `estimate_input_tokens` and
 `message_shell()`. Used ONLY when a non-Anthropic backend serves `/v1/messages`;
 an `anthropic` backend forwards verbatim (see `AnthropicAdapter`). Translation
-policy: drop what is inert (`cache_control`, history `thinking` blocks,
-server-side tools), raise `UnsupportedContent` → 400 where dropping would
+policy: drop what is inert (`cache_control` unless the caller asks to keep it —
+`keep_cache_control`, decided per backend by `OpenAIAdapter.keeps_cache_control` —,
+history `thinking` blocks, server-side tools), raise `UnsupportedContent` → 400 where dropping would
 silently answer about content the model never saw (documents/PDFs), and MOVE what
 chat can carry elsewhere: images inside a `tool_result` (Claude Code's Read on an
 image file) go into a user message right after the turn's tool messages, because
@@ -3815,7 +3837,11 @@ Every test file also says this in its own docstring; this is the overview.
 `ls tests/test_*.py` is the count of record (seventy-eight files on 2026-10-03). There
 is no blanket suite on purpose: each file exists because the mechanism it guards fails
 SILENTLY — the result looks plausible, nothing raises.
-`test_anthropic_bridge.py`, `test_prune_branch.py` (a
+`test_anthropic_bridge.py`, `test_prompt_cache_auto.py` (breakpoints kept on a public
+URL and dropped on a LAN one; the one 400 retry without them on the same slot with one
+call-log row, stream included; nothing learned from a second 400 or a 5xx; the verdict
+surviving `build_backend_adapters`; an `anthropic` backend untouched),
+`test_prune_branch.py` (a
 dead-branch prune that cascades one node too far or too few surfaces as an aborted
 generation, not an exception), `test_ratelimit_headers.py`, `test_scheduler.py`,
 `test_admin_live.py`, `test_err_text.py`, `test_gen_backend_for.py`,

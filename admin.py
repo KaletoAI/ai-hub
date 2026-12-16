@@ -2376,16 +2376,7 @@ def _backend_form(b: Optional[dict], hosts: list, prefill: Optional[dict] = None
             # ── Behavior ──────────────────────────────────────────────────────────
             + pane("behavior")
             + _btype_block("openai " + " ".join(sorted(adapters.DYNAMIC_CATALOG_TYPES)), cur_type,
-                           _field("prompt cache passthrough",
-                                  _checkbox("prompt_cache", gb("prompt_cache"), "prompt_cache"))
-                           + "<p class='hint'><b>prompt_cache</b>: keep Claude Code's cache breakpoints "
-                             "when this backend serves <code>/v1/messages</code> (translated). Turn it on "
-                             "for <b>OpenRouter</b>, which forwards them to Anthropic/Gemini models — "
-                             "without them the full context is billed again every turn. Off by default: "
-                             "the breakpoints turn a message into a content-part list, which a strict "
-                             "server may reject. Irrelevant for local models (no token billing) and for "
-                             "OpenAI models (they cache automatically).</p>"
-                           + f'<details class="optblock"{" open" if (b or {}).get("sampling_defaults") else ""}>'
+                           f'<details class="optblock"{" open" if (b or {}).get("sampling_defaults") else ""}>'
                            + "<summary>Sampling defaults <span class='muted'>— used when the caller sends "
                              "none</span></summary>"
                            + _sampling_inputs((b or {}).get("sampling_defaults"), raw=raw)
@@ -3437,8 +3428,9 @@ async def backend_save(request: Request):
         else:
             b.pop(mk, None)                     # blank = no filter (never an empty glob)
     # boolean flags: checkbox present → True, absent → drop the key (= False)
-    for flag in ("chat_only", "serverless_only", "local", "auto_restart",
-                 "prompt_cache"):
+    # (`prompt_cache` is no flag any more — cache breakpoints are kept automatically,
+    # adapters.OpenAIAdapter.keeps_cache_control; a stored value is left alone, ignored.)
+    for flag in ("chat_only", "serverless_only", "local", "auto_restart"):
         if f.get(flag):
             b[flag] = True
         else:

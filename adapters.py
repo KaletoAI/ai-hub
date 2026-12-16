@@ -691,6 +691,11 @@ class NormalizedRequest:
                                                     # what did we send?") is answerable only from the vendor's
                                                     # dashboard. Per-REQUEST, so concurrent jobs on one
                                                     # adapter cannot overwrite each other's facts.
+    cache_fallback: Optional[Callable[[], list]] = None  # Messages bridge only: set when the translated
+                                                    # chat body carries kept `cache_control` breakpoints;
+                                                    # returns the same `messages` WITHOUT them. A 400 on
+                                                    # such a body is retried ONCE with these inside the
+                                                    # same dispatch (OpenAIAdapter._cache_retry_fwd).
 
 
 # ── cloud task kinds (Meshy, Tripo): the one seam main/admin ask "which kind?" ──
@@ -1284,6 +1289,17 @@ def _forward_headers(headers) -> dict:
             if k not in _HOP_BY_HOP and k not in named and not k.startswith(_HOP_BY_HOP_PREFIXES)}
 
 
+def _carries_cache_control(messages) -> bool:
+    """Does a translated chat `messages` list carry at least one kept `cache_control`
+    breakpoint? Only then can a 400 be the breakpoints' fault (and worth a retry)."""
+    for m in messages or []:
+        content = m.get("content") if isinstance(m, dict) else None
+        if isinstance(content, list) and any(isinstance(p, dict) and p.get("cache_control")
+                                             for p in content):
+            return True
+    return False
+
+
 class OpenAIAdapter(BackendAdapter):
     """llama.cpp / llama-swap / vLLM / Ollama / Together / OpenRouter / OpenAI —
     anything that speaks `/v1/models` + `/v1/chat|completions|embeddings`.
@@ -1409,6 +1425,48 @@ class OpenAIAdapter(BackendAdapter):
             return await self._dispatch_stream(req, call)
         return await self._dispatch_once(req, call)
 
+    # Learned at runtime: this backend answered a request carrying kept cache_control
+    # breakpoints with a 400 and the same request without them with a non-error. In
+    # memory only (a restart re-learns it with one extra 400), carried over a settings
+    # change by adopt_state while the URL holds.
+    _rejects_cache_control = False
+
+    def keeps_cache_control(self) -> bool:
+        """Carry Claude Code's `cache_control` breakpoints into a translated
+        `/v1/messages` body? ON for a public (vendor) URL — OpenRouter forwards them to
+        Anthropic/Gemini models, and dropping them bills the whole context at full
+        price every turn —, OFF for a LAN box (no token billing, and llama.cpp-style
+        servers gain nothing from the part-list shape) and OFF once this backend was
+        learned to reject them (`_note_cache_retry`). Replaces the per-backend
+        `prompt_cache` flag, which is ignored."""
+        return not self._rejects_cache_control and not is_lan_url(self.backend.get("url"))
+
+    def adopt_state(self, old: BackendAdapter) -> None:
+        if (isinstance(old, OpenAIAdapter)
+                and old.backend.get("url") == self.backend.get("url")):
+            self._rejects_cache_control = old._rejects_cache_control
+
+    def _cache_retry_fwd(self, req: NormalizedRequest, call: "_Call") -> dict:
+        """The outgoing body of the ONE retry after a 400 on a body with kept
+        breakpoints: the same chat request with the plain (breakpoint-free) messages,
+        re-derived through `_payload` so sampling defaults and reasoning apply exactly
+        as on the first attempt. Becomes `call.fwd` — the call log shows what was
+        sent last."""
+        body = {**req.body, "messages": req.cache_fallback()}
+        call.fwd, call.reasoning_ctl = self._payload(replace(req, body=body, cache_fallback=None))
+        return call.fwd
+
+    def _note_cache_retry(self, status: int) -> None:
+        """Verdict of the breakpoint-free retry. Only a non-error answer proves the
+        breakpoints caused the 400: a 400 again had another cause, and a 429/5xx says
+        nothing either way — learning from those would silently switch caching off
+        (full-price context) for this backend until the next restart."""
+        if status < 400 and not self._rejects_cache_control:
+            self._rejects_cache_control = True
+            logger.warning(f"[{self.name}] rejects cache_control breakpoints (HTTP 400, "
+                           f"accepted without them) — translated /v1/messages requests "
+                           f"go out without them from now on (until restart)")
+
     async def _dispatch_messages(self, req: NormalizedRequest):
         """Serve an Anthropic Messages request off a chat-completions backend.
 
@@ -1423,18 +1481,23 @@ class OpenAIAdapter(BackendAdapter):
             # whole point (Claude Code uses it to size the context, not to bill).
             return JSONResponse({"input_tokens": estimate})
         try:
-            # `prompt_cache` (per backend): keep Claude Code's cache breakpoints in the
-            # translated body. OpenRouter forwards them to Anthropic/Gemini models, where
-            # dropping them means paying full price for the entire context every turn.
-            # Opt-in, because a strict server may reject the part-list shape it produces.
-            chat_body = anthropic_bridge.messages_to_chat(
-                req.body, keep_cache_control=bool(self.backend.get("prompt_cache")))
+            # Keep Claude Code's cache breakpoints on a public backend (see
+            # keeps_cache_control). A strict server may reject the part-list shape they
+            # produce: then the dispatch retries ONCE without them (cache_fallback) and
+            # this adapter remembers it.
+            keep = self.keeps_cache_control()
+            chat_body = anthropic_bridge.messages_to_chat(req.body, keep_cache_control=keep)
         except anthropic_bridge.UnsupportedContent as e:
             return _anthropic_error(400, "invalid_request_error", str(e))
+        fallback = None
+        if keep and _carries_cache_control(chat_body.get("messages")):
+            # Lazy: a second translation of a multi-MB context only on an actual 400.
+            def fallback():
+                return anthropic_bridge.messages_to_chat(req.body)["messages"]
         chat_body["model"] = req.real_model
         chat_req = replace(req, path="/v1/chat/completions", body=chat_body,
                            stats_endpoint=req.stats_endpoint or "/v1/messages",
-                           stream=bool(chat_body.get("stream")))
+                           stream=bool(chat_body.get("stream")), cache_fallback=fallback)
         if chat_body.get("stream"):
             # The bridge reads the chat usage chunk for message_delta; ask for it
             # explicitly — the client never sees the raw chunk.
@@ -1605,13 +1668,12 @@ class OpenAIAdapter(BackendAdapter):
         # real tokens/cost (graceful: backends that ignore the field just yield
         # no usage line → the normalizer's estimates kick in). The client only
         # sees that chunk if IT asked (call.fwd still holds its stream_options).
-        body = {**call.fwd,
-                "stream_options": {**(call.fwd.get("stream_options") or {}), "include_usage": True}}
+        def with_usage(fwd: dict) -> dict:
+            return {**fwd, "stream_options": {**(fwd.get("stream_options") or {}),
+                                              "include_usage": True}}
         want_usage = bool((call.fwd.get("stream_options") or {}).get("include_usage"))
         r2c = any(fnmatch.fnmatch(call.real_model or "", g)
                   for g in (self.backend.get("stream_reasoning_as_content") or []))
-        norm = _StreamNormalizer(want_usage, _estimate_prompt_tokens(call.fwd),
-                                 reasoning_as_content=r2c)
 
         # Open the upstream stream BEFORE building the client response: status +
         # headers arrive first, so a backend that answers with an error (llama-swap
@@ -1620,19 +1682,41 @@ class OpenAIAdapter(BackendAdapter):
         # HTTP 200 before upstream ever replied — and _dispatch_over can fail over
         # on it. Connect/timeout raise into _dispatch_over's failover exactly like
         # the non-stream path; every error exit releases the in-flight slot.
+        #
+        # A 400 on a Messages-bridge body with kept cache_control breakpoints is known
+        # here, at stream OPEN — before a single byte went to the client — so the one
+        # breakpoint-free retry (cache_fallback) happens right here, on the same slot.
         client_cm = _pooled_client(ctx)
         client = None
+        retried = False
         try:
-            payload = self._encode(call, body)
+            payload = self._encode(call, with_usage(call.fwd))
             client = await client_cm.__aenter__()
             stream_cm = client.stream("POST", call.url, content=payload,
                                       headers=call.headers, timeout=_CHAT_TIMEOUT)
             resp = await stream_cm.__aenter__()
+            if resp.status_code == 400 and req.cache_fallback is not None:
+                try:
+                    await resp.aread()
+                finally:
+                    await stream_cm.__aexit__(None, None, None)
+                if call.log_on:
+                    logger.info(f"← [{self.name}] {req.path} HTTP 400 with cache_control "
+                                f"breakpoints — retrying once without them")
+                payload = self._encode(call, with_usage(self._cache_retry_fwd(req, call)))
+                retried = True
+                stream_cm = client.stream("POST", call.url, content=payload,
+                                          headers=call.headers, timeout=_CHAT_TIMEOUT)
+                resp = await stream_cm.__aenter__()
         except BaseException:
             if client is not None:
                 await client_cm.__aexit__(None, None, None)
             self._finish(call)
             raise
+        if retried:
+            self._note_cache_retry(resp.status_code)
+        norm = _StreamNormalizer(want_usage, _estimate_prompt_tokens(call.fwd),
+                                 reasoning_as_content=r2c)
         if call.log_on:
             logger.info(f"← [{self.name}] {req.path} HTTP {resp.status_code} "
                         f"(stream open, {(time.monotonic() - call.started):.2f}s)")
@@ -1687,6 +1771,16 @@ class OpenAIAdapter(BackendAdapter):
             async with _pooled_client(self.ctx) as client:
                 resp = await client.post(call.url, content=payload,
                                          headers=call.headers, timeout=timeout)
+                if resp.status_code == 400 and req.cache_fallback is not None:
+                    # Messages bridge, kept cache_control breakpoints refused: ONE retry
+                    # without them, same slot, same call-log row (see _dispatch_stream).
+                    if call.log_on:
+                        logger.info(f"← [{self.name}] {req.path} HTTP 400 with cache_control "
+                                    f"breakpoints — retrying once without them")
+                    payload = self._encode(call, self._cache_retry_fwd(req, call))
+                    resp = await client.post(call.url, content=payload,
+                                             headers=call.headers, timeout=timeout)
+                    self._note_cache_retry(resp.status_code)
         finally:
             self._finish(call)
         # Parse ONCE (usage → tokens/cost); the body itself passes through as the
@@ -6245,6 +6339,7 @@ class NanoGPTAdapter(BackendAdapter):
                 or old.backend.get("api_key") != self.backend.get("api_key")):
             return
         self._media.adopt_state(old._media)
+        self._text.adopt_state(old._text)       # the learned cache_control verdict
         for source, display_only in ((old.model_catalogs, False),
                                      (old.display_media_catalogs, True)):
             catalogs = copy.deepcopy(source)
@@ -6947,6 +7042,7 @@ class VeniceAdapter(OpenAIAdapter):
         return caps
 
     def adopt_state(self, old: BackendAdapter) -> None:
+        super().adopt_state(old)               # the learned cache_control verdict (URL rule)
         if (not isinstance(old, VeniceAdapter)
                 or old.backend.get("url") != self.backend.get("url")
                 or old.backend.get("api_key") != self.backend.get("api_key")):
@@ -7328,6 +7424,7 @@ class WiroAdapter(BackendAdapter):
                 or old.backend.get("media_url") != self.backend.get("media_url")):
             return
         self._media.adopt_state(old._media)
+        self._text.adopt_state(old._text)       # the learned cache_control verdict
         for source, display_only in ((old.model_catalogs, False),
                                      (old.display_media_catalogs, True)):
             catalogs = copy.deepcopy(source)
@@ -7706,6 +7803,7 @@ class LuLabsAdapter(BackendAdapter):
                 or old.backend.get("api_key") != self.backend.get("api_key")):
             return
         self._media.adopt_state(old._media)
+        self._text.adopt_state(old._text)       # the learned cache_control verdict
         for source, display_only in ((old.model_catalogs, False),
                                      (old.display_media_catalogs, True)):
             catalogs = copy.deepcopy(source)

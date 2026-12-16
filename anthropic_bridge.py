@@ -364,12 +364,12 @@ def _text_parts(blocks: list, keep_cache_control: bool):
     with `keep_cache_control` and at least one breakpoint present it stays a part
     LIST so the breakpoints ride along (OpenRouter passes them to Anthropic/Gemini
     models — dropping them means paying full price for the whole context every
-    turn). Turns without a breakpoint keep the plain-string shape, so opting in
+    turn). Turns without a breakpoint keep the plain-string shape, so keeping them
     never reshapes more of the request than it has to.
 
     Note the one visible difference: in part-list form the blocks stay separate
     instead of being joined with a blank line, so a turn's rendered prompt can
-    differ marginally between `prompt_cache` on and off. It is consistent per
+    differ marginally between kept and dropped breakpoints. It is consistent per
     backend, which is what caching needs."""
     texts = [b.get("text", "") for b in blocks]
     if not keep_cache_control or not any(b.get("cache_control") for b in blocks):
@@ -389,8 +389,9 @@ def messages_to_chat(body: dict, keep_cache_control: bool = False) -> dict:
     Raises UnsupportedContent for blocks that cannot be dropped without changing
     the answer. Gateway-private `_`-prefixed keys are never forwarded.
 
-    `keep_cache_control` (backend opt-in) carries prompt-cache breakpoints into the
-    chat body instead of dropping them — see `_text_parts`."""
+    `keep_cache_control` carries prompt-cache breakpoints into the chat body instead
+    of dropping them — see `_text_parts`; the caller decides per backend
+    (adapters.OpenAIAdapter.keeps_cache_control)."""
     chat: dict = {}
     for src, dst in (("model", "model"), ("max_tokens", "max_tokens"), ("temperature", "temperature"),
                      ("top_p", "top_p"), ("top_k", "top_k"), ("stream", "stream")):

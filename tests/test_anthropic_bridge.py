@@ -184,7 +184,7 @@ class MessagesToChat(unittest.TestCase):
     def test_cache_control_survives_when_the_backend_understands_it(self):
         """OpenRouter forwards cache_control to Anthropic/Gemini models. Dropping it
         for those backends means paying full price for the whole context every turn,
-        so a backend can opt in (`prompt_cache: true`) and keep the breakpoints."""
+        so a public backend keeps the breakpoints (adapters.OpenAIAdapter.keeps_cache_control)."""
         chat = ab.messages_to_chat({"model": "m", "max_tokens": 100,
                                     "system": [{"type": "text", "text": "preamble",
                                                 "cache_control": {"type": "ephemeral"}}],
