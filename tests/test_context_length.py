@@ -286,8 +286,8 @@ class StorePersistence(unittest.TestCase):
 
 class Console(unittest.TestCase):
     def test_backend_form_renders_the_rules(self):
-        html = admin._backend_form({"name": "dx", "type": "openai", "url": "http://x",
-                                    "model_context": "glm-*=32768"}, [])
+        html = admin._facet_form({"name": "dx", "type": "openai", "url": "http://x",
+                                  "model_context": "glm-*=32768"}, {"name": "dx", "address": ""})
         self.assertIn('name="model_context"', html)
         self.assertIn("glm-*=32768", html)
 

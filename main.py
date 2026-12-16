@@ -215,6 +215,19 @@ def rebuild_backends() -> None:
         # ONE read gives both the facets and their host rows (one consistent snapshot);
         # the facets in store.list_backends() order.
         rows = store.list_backend_hosts()
+        # A facet that stores no url gets the one its row's address derives (backends v2
+        # phase 5, store.derive_facet_url) — on these fresh per-rebuild dicts only, never
+        # written back (every re-save reads the store, where it stays blank). A facet
+        # attached to a managed host is left alone: its url is the tunnel end hostctl
+        # derives (sync_host_controllers → _attach_fields). Every merged dict has a url.
+        managed_names = {r.get("managed") for r in rows if r.get("managed")}
+        for r in rows:
+            for f in r.get("facets") or ():
+                if (not str(f.get("url") or "").strip()
+                        and str(f.get("host") or "").strip() not in managed_names):
+                    f["url"] = store.derive_facet_url(r.get("address") or "",
+                                                      f.get("type", "openai"))
+                f.setdefault("url", "")
         facets = sorted((f for r in rows for f in r.get("facets") or ()),
                         key=lambda f: (str(f.get("name")), str(f.get("type", "openai"))))
         for b in facets:
@@ -10452,9 +10465,6 @@ admin.bind(runpod_probe=runpod_probe, runpod_object_info=runpod_object_info,
            admin_session_tag=admin_session_tag,
            admin_credential_exists=admin_credential_exists,
            admin_change_refusal=admin_change_refusal,
-           backend_api_key=lambda name, typ: next(
-               (b.get("api_key") for b in backends
-                if b["name"] == name and b.get("type", "openai") == typ), None),
            dashboard_snapshot=dashboard_snapshot, cancel_generation=cancel_generation,
            drain_backend=console_begin_drain, cancel_drain=cancel_drain,
            set_backend_enabled=console_set_backend_enabled,

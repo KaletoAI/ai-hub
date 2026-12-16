@@ -339,16 +339,17 @@ class ManagedSave(_Base):
     def test_config_backend_cannot_be_attached(self):
         self.live = [{"name": "vllm", "type": "openai", "url": "http://h:1", "enabled": True,
                       "healthy": True, "models": 0, "source": "config"}]
-        self.refused(_mform(orig="openai:vllm"), "config-defined")
+        self.refused(_mform(), "config-defined")
         self.assertIsNone(self.row())
-        # unattached, the same config backend's copy saves as before
-        r = self.save(_mform(orig="openai:vllm", host_managed="", url="http://h:1"))
-        self.assertEqual(r.status_code, 303)
+        # (the console's "edit a config backend = an editable store copy" path is gone
+        # with backends v2 phase 5a: every backend is a store facet)
 
-    def test_refused_form_is_shown_as_typed(self):
-        html = self.refused(_mform(remote_port="lots", svc_setup="echo SETUP-TEXT"),
-                            'value="lots"', "echo SETUP-TEXT", "vllm serve m --port 8000")
-        self.assertRegex(html, r'<option value="vm1" selected>')
+    def test_refused_save_says_why_and_writes_nothing(self):
+        # The managed-host fields are not rendered by the phase-5a facet form (their tab
+        # comes next), so a refused full-form POST is answered with its reason, 400, and
+        # nothing stored — the typed attachment is not re-shown.
+        self.refused(_mform(remote_port="lots", svc_setup="echo SETUP-TEXT"), "remote port")
+        self.assertIsNone(self.row())
 
     def test_detach_clears_the_derived_url_and_ports(self):
         self.save(_mform())
@@ -388,6 +389,12 @@ class ManagedSave(_Base):
 
 
 class ManagedForm(_Base):
+    """A facet attached to a managed host, in its tab (backends v2 phase 5a): the
+    attachment — host, remote/local port, the service fields — is NOT rendered, and the
+    form does not post the 'managed' field group, so a Save keeps all of it as stored
+    (pinned in test_backends_console). The url is the tunnel end: readonly, never
+    disabled (a disabled input is not submitted, and an absent field reads as cleared)."""
+
     def setUp(self):
         super().setUp()
         for n in ("vm1", "vm2"):
@@ -400,69 +407,35 @@ class ManagedForm(_Base):
         b.update(over)
         return b
 
-    def test_host_select_lists_every_managed_host(self):
-        html = admin._backend_form(self._b(), ["gpu1"])
-        m = re.search(r'<select name="host_managed"[^>]*>(.*?)</select>', html, re.S)
-        self.assertIsNotNone(m)
-        opts = re.findall(r'<option value="([^"]*)"', m.group(1))
-        self.assertEqual(opts, ["", "vm1", "vm2"])
-        self.assertIn("(none / free text)", m.group(1))
-        self.assertRegex(m.group(1), r'<option value="vm1" selected>')
-        self.assertIn('name="host"', html)                      # the free text stays
-        plain = admin._backend_form({"name": "p", "type": "openai", "url": "http://h:1",
-                                     "host": "gpu1"}, ["gpu1"])
-        self.assertRegex(plain, r'<option value="" selected>')
-        self.assertIn('name="host" value="gpu1"', plain)
+    def form(self, b) -> str:
+        return admin._facet_form(b, {"name": "vm1", "address": ""})
+
+    def test_attachment_fields_are_not_rendered_nor_posted(self):
+        html = self.form(self._b(svc_setup="apt-get install -y x", svc_health="/health"))
+        for k in ("host", "host_managed", "remote_port", "local_port", "svc_setup",
+                  "svc_start", "svc_health"):
+            self.assertNotIn(f'name="{k}"', html, k)
+        groups = re.search(r'name="groups" value="([^"]*)"', html).group(1).split()
+        self.assertNotIn("managed", groups)
 
     def test_url_readonly_not_disabled_with_a_hint(self):
-        html = admin._backend_form(self._b(), [])
+        html = self.form(self._b())
         tag = re.search(r'<input[^>]*name="url"[^>]*>', html).group(0)
         self.assertIn("readonly", tag)
         self.assertNotIn("disabled", tag)
-        self.assertIn("derived", html)
-        plain = admin._backend_form({"name": "c", "type": "comfyui", "url": "http://x:1"}, [])
+        self.assertIn('value="http://127.0.0.1:18100"', tag)
+        self.assertIn("tunnel", html)
+        plain = admin._facet_form({"name": "c", "type": "comfyui", "url": "http://x:1"},
+                                  {"name": "c", "address": ""})
         self.assertNotIn("readonly", re.search(r'<input[^>]*name="url"[^>]*>', plain).group(0))
 
-    def test_managed_block_shown_only_with_a_managed_host(self):
-        block = r'<fieldset[^>]*data-mhost[^>]*>'
-        self.assertNotIn("display:none", re.search(block, admin._backend_form(self._b(), []))
-                         .group(0))
-        plain = admin._backend_form({"name": "p", "type": "openai", "url": "http://h:1"}, [])
-        self.assertIn("display:none", re.search(block, plain).group(0))
-        for k in ("remote_port", "svc_setup", "svc_start", "svc_health"):
-            self.assertIn(f'name="{k}"', plain)                 # rendered, only hidden
-
-    def test_remote_port_prefilled_from_the_profile(self):
-        new = admin._backend_form(None, [])
-        self.assertIn('name="remote_port" value="8000"', new)
-        comfy = admin._backend_form({"name": "c", "type": "comfyui", "url": "http://x:1"}, [])
-        self.assertIn('name="remote_port" value="8188"', comfy)
-        self.assertIn('name="remote_port" value="8001"', admin._backend_form(self._b(), []))
-
-    def test_command_fields_and_hints(self):
-        html = admin._backend_form(self._b(svc_setup="apt-get install -y x",
-                                           svc_health="/health"), [])
-        self.assertIn("apt-get install -y x</textarea>", html)
-        self.assertIn("serve</textarea>", html)
-        self.assertIn('name="svc_health" value="/health"', html)
-        self.assertIn("no tokens here", html.lower())
-        self.assertIn("plain text", html)
-        self.assertIn("the HF token belongs in <b>Server → API Keys</b>", html)
-        self.assertIn("-y", html)
-        self.assertIn("&lt;/dev/null", html)                    # stdin eats the script
-        self.assertIn("127.0.0.1", html)                        # where it must listen
-        # the command fields sit in an openai-only block
-        m = re.search(r'<div data-btype="openai"[^>]*>(?:(?!</fieldset>).)*name="svc_start"',
-                      html, re.S)
-        self.assertIsNotNone(m)
-
     def test_token_never_rendered(self):
-        self.assertNotIn("SECRET-TOKEN", admin._backend_form(self._b(), []))
+        self.assertNotIn("SECRET-TOKEN", self.form(self._b()))
 
     def test_thunder_fields_are_gone(self):
         for t in ("openai", "comfyui", "meshy", "tripo", "anthropic"):
-            html = admin._backend_form({"name": "x", "type": t, "url": "http://x:1",
-                                        "thunder": {"gpu_type": "h100"}}, [])
+            html = admin._facet_form({"name": "x", "type": t, "url": "http://x:1",
+                                      "thunder": {"gpu_type": "h100"}}, {"name": "x", "address": ""})
             self.assertNotIn('name="thunder_', html, t)
             self.assertNotIn("Thunder Compute", html, t)
         for gone in ("_THUNDER_GPUS", "_THUNDER_TEMPLATES", "_THUNDER_COMMIT_DEFAULT",
@@ -572,14 +545,20 @@ class Panel(_Base):
         self.views = {"tc": _view(phase="off", op="starting")}
         self.assertIn('<main data-live="3">', self.page())
 
-    def test_editor_is_never_live(self):
-        # The morph would reset the visibility the type select's JS set (switch "+ New"
-        # to comfyui and 3 s later its panes vanish) — only the plain list is live.
+    def test_an_open_backend_is_live_its_forms_are_not_morphed(self):
+        # An open backend keeps the page live (the table under it must follow) — its
+        # forms sit in [data-live-skip], so a tick never resets what is being typed. The
+        # other editors (new backend, managed host) stay static as before.
         self.views = {"tc": _view(phase="ready")}
         store.upsert_backend({"name": "tc", "type": "comfyui", "url": "http://127.0.0.1:18100",
                               "host": "tc", "local_port": 18100, "remote_port": 8188})
-        for qp in ({"edit": "comfyui:tc"}, {"new": "1"}, {"host": "gpu1"},
-                   {"mhost": "tc"}, {"mhost_new": "1"}):
+        row = store.backend_host_of("tc", "comfyui")
+        html = self.page({"b": row})
+        self.assertIn("<main data-live=", html)
+        for m in re.finditer(r'<form action="/ui/backends/(save|host-save2)"', html):
+            before = html[:m.start()]
+            self.assertGreater(before.rfind("data-live-skip"), before.rfind("</div>"), m.group(0))
+        for qp in ({"new": "1"}, {"mhost": "tc"}, {"mhost_new": "1"}):
             html = self.page(qp)
             self.assertIn("<main>", html, qp)
             self.assertNotIn("<main data-live", html, qp)
@@ -2282,18 +2261,25 @@ class ServiceTable(_Base):
 
 class HostsPanel(_Base):
     def test_every_managed_host_is_listed_also_without_comfyui(self):
-        # spec: "_hosts_panel zeigt jeden gesteuerten Host, auch ohne ComfyUI-Dienst"
+        # spec: every managed host is visible, also one without a ComfyUI service — its
+        # backend ROW (store.set_managed_host links/creates it) is a row of the table
         self.live = [{"name": "vllm", "type": "openai", "url": "http://127.0.0.1:18101",
                       "host": "vm2", "enabled": True, "healthy": True, "models": 1,
                       "source": "ui"}]
+        for n in ("vm2", "vm3"):
+            store.set_managed_host(n, {"provider": "thunder", "options": {}})
+        store.upsert_backend({"name": "vllm", "type": "openai", "url": "http://127.0.0.1:18101",
+                              "host": "vm2"})
         self.views = {"vm2": _view(name="vm2"), "vm3": _view(name="vm3")}
         html = self.page()
-        panel = html[html.index("Hosts · GPU policy"):]
-        self.assertIn("vm2", panel)
-        self.assertIn("vllm (openai)", panel)
-        self.assertIn("vm3", panel)
-        self.assertIn("no backend attached", panel)
-        self.assertIn('href="/ui/backends?mhost=vm2"', panel)
+        table = re.search(r'<table class="btable".*?</table>', html, re.S).group(0)
+        for n in ("vm2", "vm3"):
+            tr = re.search(rf'<tr class="brow[^"]*" data-k="brow-{n}">.*?</tr>', table, re.S)
+            self.assertIsNotNone(tr, n)
+            self.assertIn("managed", tr.group(0))
+        self.assertIn("OpenAI", re.search(r'data-k="brow-vm2">.*?</tr>', table, re.S).group(0))
+        self.assertIn("no facets", re.search(r'data-k="brow-vm3">.*?</tr>', table, re.S).group(0))
+        self.assertIn('href="/ui/backends?mhost=vm2"', html)        # the card's Settings
 
 
 # ── the setup flow (operator test 2026-09-30): token once per provider, a form that
@@ -2687,44 +2673,27 @@ class CardAddBackend(_Base):
 
 
 class BackendPrefillFromHost(_Base):
-    """The form the card's links open: type set, the host selected (its service block
-    visible on load, url readonly), the profile's remote port, a free name."""
+    """The managed-host card's "+ … on this host" links (GET ?new=1&type=&host=): the
+    phase-5a console cannot attach a service yet (the managed-host tab comes next), so the
+    link opens that host's backend and SAYS so — never an editor that would save a
+    half-attached facet, and never a write (a GET)."""
 
     def setUp(self):
         super().setUp()
         store.set_managed_host("tc", {"provider": "thunder", "options": {}})
 
-    def form(self, qp) -> str:
-        m = re.search(r'<form action="/ui/backends/save" method="post"[^>]*>.*?</form>',
-                      self.page(qp), re.S)
-        self.assertIsNotNone(m)
-        return m.group(0)
-
-    def test_comfyui_prefill(self):
-        f = self.form({"new": "1", "type": "comfyui", "host": "tc"})
-        self.assertRegex(f, r'<select name="type"[^>]*>.*?<option value="comfyui" selected>',)
-        self.assertRegex(f, r'<option value="tc" selected>tc</option>')
-        fs = re.search(r'<fieldset[^>]*data-mhost[^>]*>', f).group(0)
-        self.assertNotIn("display:none", fs)
-        self.assertIn("readonly", re.search(r'<input[^>]*name="url"[^>]*>', f).group(0))
-        self.assertIn('name="remote_port" value="8188"', f)
-        self.assertIn('name="name" value="tc-comfy"', f)
-        self.assertNotIn('name="orig"', f)                     # a new backend
-
-    def test_openai_prefill_and_a_taken_name(self):
-        self.live = [{"name": "tc-llm", "type": "openai", "url": "http://x:1",
-                      "enabled": True, "healthy": True, "models": 0, "source": "ui"}]
-        store.upsert_backend({"name": "tc-llm-2", "type": "comfyui", "url": "http://y:1"})
-        f = self.form({"new": "1", "type": "openai", "host": "tc"})
-        self.assertIn('name="remote_port" value="8000"', f)
-        self.assertIn('name="name" value="tc-llm-3"', f)
-        self.assertRegex(f, r'<option value="tc" selected>tc</option>')
+    def test_card_link_opens_the_hosts_backend_and_says_why(self):
+        before = store.list_backends()
+        html = self.page({"new": "1", "type": "comfyui", "host": "tc"})
+        self.assertIn("cannot be added here yet", html)
+        self.assertRegex(html, r'<tr class="brow sel" data-k="brow-tc">')
+        self.assertNotIn('action="/ui/backends/host-new"', html)
+        self.assertEqual(store.list_backends(), before)
 
     def test_unknown_host_is_ignored(self):
-        f = self.form({"new": "1", "type": "comfyui", "host": "nope"})
-        self.assertRegex(f, r'<option value="" selected>')
-        self.assertIn('name="name" value=""', f)
-        self.assertIn("display:none", re.search(r'<fieldset[^>]*data-mhost[^>]*>', f).group(0))
+        html = self.page({"new": "1", "type": "comfyui", "host": "nope"})
+        self.assertNotIn("cannot be added here yet", html)
+        self.assertNotIn('class="brow sel"', html)
 
 
 class ForeignInstances(_Base):

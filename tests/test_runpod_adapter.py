@@ -16,6 +16,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import sys
 import unittest
 import unittest.mock
@@ -566,52 +567,49 @@ class Console(unittest.TestCase):
         import admin
         self.admin = admin
 
-    def test_type_select_offers_runpod_forces_paid_and_names_the_tab(self):
-        html = self.admin._type_select("runpod")
-        self.assertIn('<option value="runpod" selected>runpod</option>', html)
-        self.assertIn("RunPod", html)
-        self.assertIn("runpod", html.split("bill=", 1)[1][:80])
-        self.assertEqual(self.admin._type_tab_label("runpod"), "RunPod")
+    def test_runpod_is_offered_forces_paid_and_names_its_tab(self):
+        a = self.admin
+        self.assertIn("runpod", a._facet_types())                 # "+" add / New backend
+        self.assertIn('<option value="runpod">RunPod</option>', a._new_backend_form())
+        self.assertEqual(a._facet_type_label("runpod"), "RunPod")
+        self.assertIn("runpod", a.adapters.BILLING_TYPES)        # the save forces paid
 
     def test_form_renders_the_runpod_block(self):
-        html = self.admin._backend_form({"name": "rp", "type": "runpod", "url": URL,
-                                         "queue_max_s": 120, "cost_per_hour": 1.75}, [])
-        self.assertIn('data-btype="runpod"', html)
+        html = self.admin._facet_form({"name": "rp", "type": "runpod", "url": URL,
+                                       "queue_max_s": 120, "cost_per_hour": 1.75},
+                                      {"name": "rp", "address": ""})
+        self.assertIn("runpod", re.search(r'name="groups" value="([^"]*)"', html).group(1).split())
         for f in ("rp_max_wait", "rp_poll_interval", "queue_max_s", "cost_per_hour"):
             self.assertIn(f'name="{f}"', html)
         self.assertIn("paid — always", html)
 
-    def test_list_row_badge_probe_button_and_escaped_state(self):
+    def test_status_probe_button_and_escaped_state(self):
+        # backends v2 phase 5a: the facts sit in the table symbol's tooltip and in the
+        # facet tab's status line; the probe button in that status line
         a = self.admin
         self.assertIn("runpod", a._type_badge("runpod"))
-        info = {"backends": [{
-            "name": "rp", "type": "runpod", "url": URL, "enabled": True, "healthy": True,
-            "models": 0, "source": "ui", "paid": True,
-            "runpod": {"workers_idle": 1, "workers_running": 2, "in_queue": 3, "workers_max": 5,
-                       "probe": {"state": "failed", "error": "<script>x</script>"}}}],
-            "hosts": {}}
-        with unittest.mock.patch.object(a, "_gateway_info", lambda: info), \
-                unittest.mock.patch.object(a.store, "is_active", lambda: False):
-            r = asyncio.run(a._backends_view({}))
-        html = r.body.decode()
-        self.assertIn("/ui/backends/runpod-probe?id=", html)
-        self.assertIn("⚡", html)
-        self.assertIn("probe failed", html)
-        self.assertNotIn("<script>x</script>", html)
-        self.assertIn("probe failed: &lt;script&gt;x&lt;/script&gt;", html)
-        self.assertIn("workers 2 running / 1 idle, max 5 · queue 3", html)
+        b = {"name": "rp", "type": "runpod", "url": URL, "enabled": True, "healthy": True,
+             "models": 0, "source": "ui", "paid": True,
+             "runpod": {"workers_idle": 1, "workers_running": 2, "in_queue": 3, "workers_max": 5,
+                        "probe": {"state": "failed", "error": "<script>x</script>"}}}
+        fac = {"name": "rp", "type": "runpod", "url": URL}
+        for html in (a._facet_status(b, fac), a._facet_symbol(b, fac)):
+            self.assertIn("probe failed", html)
+            self.assertNotIn("<script>x</script>", html)
+            self.assertIn("probe failed: &lt;script&gt;x&lt;/script&gt;", html)
+            self.assertIn("workers 2 running / 1 idle, max 5 · queue 3", html)
+        st = a._facet_status(b, fac)
+        self.assertIn("/ui/backends/runpod-probe?id=", st)
+        self.assertIn(">Probe<", st)
 
     def test_unknown_workers_max_is_omitted(self):
         a = self.admin
         def render(wm):
-            info = {"backends": [{
-                "name": "rp", "type": "runpod", "url": URL, "enabled": True, "healthy": True,
-                "models": 0, "source": "ui", "paid": True,
-                "runpod": {"workers_idle": 1, "workers_running": 2, "in_queue": 3,
-                           "workers_max": wm}}], "hosts": {}}
-            with unittest.mock.patch.object(a, "_gateway_info", lambda: info), \
-                    unittest.mock.patch.object(a.store, "is_active", lambda: False):
-                return asyncio.run(a._backends_view({})).body.decode()
+            b = {"name": "rp", "type": "runpod", "url": URL, "enabled": True, "healthy": True,
+                 "models": 0, "source": "ui", "paid": True,
+                 "runpod": {"workers_idle": 1, "workers_running": 2, "in_queue": 3,
+                            "workers_max": wm}}
+            return " · ".join(a._facet_facts(b))
         h = render(None)
         self.assertNotIn("max None", h)
         self.assertIn("workers 2 running / 1 idle · queue 3", h)

@@ -264,6 +264,8 @@ class _Store(unittest.TestCase):
             setattr(admin, k, lambda: None)
         self.wf = {"1": {"class_type": "KSampler", "inputs": {"seed": 1, "steps": 20, "cfg": 7}},
                    "2": {"class_type": "LoadImage", "inputs": {"image": "x.png"}}}
+        # backends v2: every backend is a store facet in a backend row (here row NASTY)
+        store.upsert_backend({"name": NASTY, "type": "comfyui", "url": "http://127.0.0.1:9"})
         store.upsert(NASTY, [{"backend": NASTY, "task": "text2img", "workflow_json": self.wf,
                               "mapping": {"steps": {"node": "1", "field": "steps"},
                                           "cfg": {"node": "1", "field": "cfg"}},
@@ -285,13 +287,16 @@ class _Store(unittest.TestCase):
         return self.c.post(url, headers={**SAME, **(headers or {})}, follow_redirects=False, **kw)
 
 
+_NQ = NASTY.replace("%", "%25").replace("&", "%26").replace("+", "%2B").replace("#", "%23").replace(" ", "%20")
+# the open backend (its General tab and its facet's tab with the status actions)
+OPEN = f"/ui/backends?b={_NQ}&tab=f:comfyui:{_NQ}"
 PAGES = ["/ui/backends", f"/ui/backends?edit=comfyui:{NASTY}", "/ui/aliases?sub=chat",
          "/ui/aliases?cedit=" + NASTY.replace("%", "%25").replace("&", "%26").replace("+", "%2B")
          .replace("#", "%23").replace(" ", "%20"),
          "/ui/aliases?sub=media",
          "/ui/aliases?edit=" + NASTY.replace("%", "%25").replace("&", "%26").replace("+", "%2B")
          .replace("#", "%23").replace(" ", "%20"),
-         "/ui/reasoning", "/ui/users", "/ui/playground?sub=voice", "/ui/backends?mhost_new=1"]
+         "/ui/reasoning", "/ui/users", "/ui/playground?sub=voice", "/ui/backends?mhost_new=1", OPEN]
 
 
 class RenderedPages(_Store):
@@ -312,7 +317,7 @@ class RenderedPages(_Store):
 
     def test_pages_do_offer_their_actions_as_post_buttons(self):
         pages = self._crawl()
-        want = {"/ui/backends": "/ui/backends/drain", "/ui/users": "/ui/users/delete",
+        want = {OPEN: "/ui/backends/drain", "/ui/users": "/ui/users/delete",
                 "/ui/reasoning": "/ui/reasoning/toggle", "/ui/aliases?sub=media": "/ui/mapping/copy",
                 "/ui/playground?sub=voice": "/ui/playground/voice-ship"}
         for url, action in want.items():
@@ -329,7 +334,7 @@ class RenderedPages(_Store):
                 if not target.startswith("/ui/"):
                     continue
                 for k, v in _qs(target).items():
-                    if k in ("alias", "name", "edit", "cedit", "backend") and "a&b" in target + v:
+                    if k in ("alias", "name", "edit", "cedit", "backend", "b", "id") and "a&b" in target + v:
                         self.assertIn(v, (NASTY, "comfyui:" + NASTY), f"{url}: {target}")
                         seen += 1
         self.assertGreater(seen, 8)

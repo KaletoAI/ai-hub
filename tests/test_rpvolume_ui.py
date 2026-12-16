@@ -1,5 +1,6 @@
 """Volume console contracts that can otherwise silently clear fields or bill twice."""
 import asyncio
+import re
 import unittest
 from unittest.mock import patch, AsyncMock
 from urllib.parse import urlencode
@@ -54,13 +55,23 @@ class VolumeUI(unittest.TestCase):
             self.assertIn(text, html)
         self.assertNotIn('value="True"', html)
 
-    def test_volume_select_rendered_in_all_panes(self):
-        """Switching backend types must not clear an unrendered volume field."""
+    def test_volume_kept_where_not_rendered(self):
+        """A facet form that does not render the volume field must not clear it: since
+        backends v2 phase 5a only the runpod facet renders it (selected), and only a form
+        that posts the 'runpod' field group has its volume read by the save."""
         with patch.object(admin, '_volume_names', return_value=['models'], create=True):
             for kind in ('openai', 'comfyui', 'runpod', 'meshy', 'anthropic'):
-                html = admin._backend_form({'name': 'worker', 'type': kind, 'volume': 'models'}, [])
-                self.assertIn('name="volume"', html)
-                self.assertIn('value="models" selected', html)
+                html = admin._facet_form({'name': 'worker', 'type': kind, 'volume': 'models'},
+                                         {'name': 'worker', 'address': ''})
+                groups = re.search(r'name="groups" value="([^"]*)"', html).group(1).split()
+                if kind == 'runpod':
+                    self.assertIn('runpod', groups)
+                    self.assertIn('name="volume"', html)
+                    self.assertIn('value="models" selected', html)
+                else:
+                    self.assertNotIn('runpod', groups, kind)
+                    self.assertNotIn('name="volume"', html, kind)
+        self.assertNotIn('runpod', admin._posted_groups({'groups': 'core comfy'}))
 
     def test_missing_requires_billing_confirm(self):
         """Recreation must warn that an empty replacement starts a new bill."""

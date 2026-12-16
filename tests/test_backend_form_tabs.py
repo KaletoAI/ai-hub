@@ -1,21 +1,22 @@
-"""The backend form is ONE form in four tabs — and both halves of that fail silently.
+"""The backend detail is tabs (General + one per facet), each facet tab its OWN form —
+and every half of that fails silently.
 
-A pane switched by `display` keeps every input in the POST; a field that got lost while
-the form was re-sorted, or that ended up rendered TWICE, is not an error anywhere:
-`backend_save` reads an absent field as "cleared", so the next Save wipes a stored value
-(the api key, the ComfyUI output dir, the sampling defaults) and a duplicated one saves
-whichever copy the browser sent last. Likewise a pane whose tab button is missing — or
-whose button is hidden for the current type — is simply unreachable in the browser, with
-nothing in any log to say so.
+backend_save reads an absent field as "cleared", so since backends v2 phase 5a a facet
+form posts the list of FIELD GROUPS it carries (hidden 'groups') and the save touches
+only those. That trades one silent failure for two new ones, both pinned here, for every
+facet type:
+  · a field rendered OUTSIDE the groups the form posts is read by nobody — the edit
+    is dropped on Save and nothing says so;
+  · a field the save reads for a posted group but that is NOT rendered is "cleared" on
+    every Save (the api key, a ComfyUI dir, the sampling defaults);
+  · a field rendered twice saves whichever copy the browser sent last.
+The group → keys map is derived from backend_save's own source (each group's reads sit
+in an 'if "<group>" in G' block), so a new field cannot be forgotten here.
 
-So this pins, for every backend type and for both Add (`b=None`) and Edit:
-  · every form key `backend_save` reads is rendered EXACTLY ONCE (the key list is
-    derived from `backend_save`'s own source, so a new field cannot be forgotten here),
-  · every field sits in exactly one pane, and every pane has a tab button,
-  · the model whitelist/blacklist pair is there for EVERY type — it filters ComfyUI
-    checkpoint lists just as it filters an LLM catalog, so it must not have landed in a
-    type-hidden block,
-  · and a save roundtrip actually stores those two, for all types.
+The tabs themselves: a pane without a button (or a button without a pane) is simply
+unreachable in the browser, a tab <button> without type=button submits its form, and
+the switching script must already be on the page before a live morph brings a detail
+in (the morph never inserts a script).
 
 Run: python -m unittest tests.test_backend_form_tabs -v
 """
@@ -31,7 +32,7 @@ import unittest
 from html.parser import HTMLParser
 from urllib.parse import urlencode
 
-# `import main` reads ./config.yaml at import time — give it a minimal one in a temp cwd
+# 'import main' reads ./config.yaml at import time — give it a minimal one in a temp cwd
 # (same dance as test_cloud_editor.py).
 _here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _prev = os.getcwd()
@@ -50,11 +51,11 @@ finally:
     del _tmp
 
 
-TYPES = ("openai", "comfyui", "meshy", "tripo", "anthropic")
+TYPES = admin._facet_types()
 
-# A backend with EVERY editable key set, so an Edit render has a value to lose.
+# A facet with EVERY editable key set, so a render has a value to lose.
 FULL = {
-    "name": "b1", "url": "http://x:8188", "host": "gpu1", "paid": True,
+    "name": "b1", "url": "http://x:8188", "paid": True,
     "max_concurrent": 2, "api_key": "sek", "models_allow": "gpt-*, claude-*",
     "models_deny": "*-embed, *:free", "chat_only": True, "serverless_only": True,
     "local": True, "model_context": "glm-*=32768",
@@ -62,94 +63,60 @@ FULL = {
     "restart_cooldown_s": 600, "stuck_after_s": 90, "self_retries": 1,
     "max_wait": 600, "poll_interval": 1.5, "auth_mode": "api_key",
     "models": ["claude-sonnet-5"], "sampling_defaults": {"temperature": 0.85},
-    # a managed host's service fields (rendered for every type, shown only with one)
-    "remote_port": 8001, "local_port": 18100, "svc_setup": "pip install -y x",
-    "svc_start": "serve --port 8001", "svc_health": "/health",
+    "power_ssh": "root@gpu-host", "power_script": "/usr/local/sbin/egpu",
 }
-
-# The id-based type blocks that predate `data-btype` — same meaning, different marker.
-_ID_TYPES = {"llmopts": "openai", "comfyopts": "comfyui",
-             "cloudopts": "cloud", "anthopts": "anthropic"}
+ROW = {"name": "box", "address": "192.168.8.40"}
+HIDDEN = {"orig", "host_row", "type", "groups"}
 
 
-class _FormMap(HTMLParser):
-    """Where every named control sits: its enclosing pane (`data-btab`) and the
-    type-conditional block it is in, if any (`data-btype`, or one of the four historic
-    ids). Hand-written because the console renders HTML as strings — there is nothing
-    to query — and because "which pane is this field in" is exactly the question a
-    re-sorted form can get wrong."""
-
-    VOID = {"input", "br", "hr", "img", "meta", "link", "source", "col", "area", "base"}
-    NAMED = {"input", "select", "textarea"}
+class _Fields(HTMLParser):
+    """Every named control of a markup (name → count) and the start tags (for ids)."""
 
     def __init__(self, html: str):
         super().__init__(convert_charrefs=True)
-        self.stack: list = []          # [(tag, pane, btype)]
-        self.fields: dict = {}         # name -> [(pane, btype), …]
-        self.panes: list = []          # data-btab values, document order
-        self.tabs: list = []           # data-tab button values
+        self.fields: dict = {}
+        self.tags: list = []
         self.feed(html)
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
-        pane = self.stack[-1][1] if self.stack else None
-        btype = self.stack[-1][2] if self.stack else None
-        if a.get("data-btab"):
-            pane = a["data-btab"]
-            self.panes.append(pane)
-        if a.get("data-btype"):
-            btype = a["data-btype"]
-        elif a.get("id") in _ID_TYPES:
-            btype = _ID_TYPES[a["id"]]
-        if a.get("data-tab"):
-            self.tabs.append(a["data-tab"])
-        if tag in self.NAMED and a.get("name"):
-            self.fields.setdefault(a["name"], []).append((pane, btype))
-        if tag not in self.VOID:
-            self.stack.append((tag, pane, btype))
+        self.tags.append((tag, a))
+        if tag in ("input", "select", "textarea") and a.get("name"):
+            self.fields[a["name"]] = self.fields.get(a["name"], 0) + 1
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
 
-    def handle_endtag(self, tag):
-        for i in range(len(self.stack) - 1, -1, -1):
-            if self.stack[i][0] == tag:
-                del self.stack[i:]
-                return
+
+def _group_of(test) -> str:
+    """'x' for an If test that is (or contains, in an 'and') the compare "x" in G."""
+    nodes = test.values if isinstance(test, ast.BoolOp) else [test]
+    for n in nodes:
+        if (isinstance(n, ast.Compare) and isinstance(n.left, ast.Constant)
+                and isinstance(n.ops[0], ast.In) and isinstance(n.comparators[0], ast.Name)
+                and n.comparators[0].id == "G"):
+            return n.left.value
+    return ""
 
 
-def _form_keys(fn) -> set:
-    """The form keys a handler reads, from its own source — so a field added to
-    `backend_save` is covered here without anyone remembering to list it.
-
-    Two shapes: a literal (`f.get("host")`, `f["api_key"]`) and a loop over a tuple of
-    literals whose loop variable reaches `f.get(...)` — which is how the boolean flags,
-    the numeric keys and the cloud_* pairs are read. `smp_*` is deliberately NOT covered
-    (it is built from a table in `_parse_sampling_form`) and is asserted separately."""
-    tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
-
-    def get_calls(node):
-        for n in ast.walk(node):
+def _reads(node) -> set:
+    """The form keys read inside 'node': f.get("k") / f["k"], and the literal tuples a
+    for-loop feeds into f.get(loop var) — how the flags and numeric keys are read."""
+    def get_args(nd):
+        for n in ast.walk(nd):
             if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
                     and n.func.attr == "get" and isinstance(n.func.value, ast.Name)
                     and n.func.value.id == "f" and n.args):
                 yield n.args[0]
-            if (isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name)
-                    and n.value.id == "f"):
-                yield n.slice
-
-    keys = {a.value for a in get_calls(tree)
-            if isinstance(a, ast.Constant) and isinstance(a.value, str)}
-    for n in ast.walk(tree):
+    keys = {a.value for a in get_args(node) if isinstance(a, ast.Constant) and isinstance(a.value, str)}
+    for n in ast.walk(node):
         if not (isinstance(n, ast.For) and isinstance(n.iter, ast.Tuple)):
             continue
-        used = {a.id for a in get_calls(n) if isinstance(a, ast.Name)}
+        used = {a.id for a in get_args(n) if isinstance(a, ast.Name)}
         tgt = n.target
         names = [tgt.id] if isinstance(tgt, ast.Name) else [
             e.id for e in getattr(tgt, "elts", []) if isinstance(e, ast.Name)]
         idxs = [i for i, nm in enumerate(names) if nm in used]
-        if not idxs:
-            continue                       # a loop over keys it only pops, not reads
         for elt in n.iter.elts:
             vals = [elt] if not isinstance(elt, ast.Tuple) else list(elt.elts)
             for i in idxs:
@@ -158,138 +125,117 @@ def _form_keys(fn) -> set:
     return keys
 
 
-SAVE_KEYS = _form_keys(admin.backend_save)
+def _save_groups() -> dict:
+    """group → the form keys backend_save reads for it; 'core' = read outside every
+    group block."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(admin.backend_save)))
+    fn = tree.body[0]
+    out: dict = {}
+    grouped: set = set()
+    for n in ast.walk(fn):
+        if isinstance(n, ast.If) and _group_of(n.test):
+            ks = set()
+            for st in n.body:
+                ks |= _reads(st)
+            out.setdefault(_group_of(n.test), set()).update(ks)
+            grouped |= ks
+    out["core"] = _reads(fn) - grouped
+    return out
 
 
-def _render(btype: str, edit: bool) -> str:
-    b = dict(FULL, type=btype, name=btype) if edit else None
-    return admin._backend_form(b, ["gpu1", "gpu2"])
+GROUP_KEYS = _save_groups()
 
 
-class FormKeysAreDerivable(unittest.TestCase):
-    """Guards the derivation itself: if `_form_keys` ever stopped finding the loop-driven
-    keys it would return a small set and every test below would pass vacuously."""
-
-    def test_extraction_finds_both_shapes(self):
-        for k in ("name", "url", "api_key",           # literal f.get / f[...]
-                  "host", "host_managed", "remote_port",   # the host select + its port
-                  "svc_setup", "svc_start", "svc_health",
-                  "chat_only", "auto_restart",        # the boolean-flag loop
-                  "stuck_after_s", "max_wait",        # the numeric loop
-                  "cloud_max_wait", "cloud_poll_interval",   # the (src, dst, cast) loop
-                  "models_allow", "models_deny"):
-            self.assertIn(k, SAVE_KEYS, f"{k} not derived from backend_save")
-        self.assertNotIn("k", SAVE_KEYS)              # loop vars are not keys
-        # the old Thunder block is gone: no field of it is read any more
-        self.assertEqual([k for k in SAVE_KEYS if k.startswith("thunder")], [])
-        self.assertGreater(len(SAVE_KEYS), 20)
+def _facet(t: str) -> dict:
+    return dict(FULL, type=t, name=t)
 
 
-class EveryFieldRenderedOnce(unittest.TestCase):
-    def test_every_saved_key_appears_exactly_once(self):
+def _render(t: str) -> str:
+    return admin._facet_form(_facet(t), ROW)
+
+
+def _groups_posted(html: str) -> list:
+    return re.search(r'name="groups" value="([^"]*)"', html).group(1).split()
+
+
+class GroupKeysAreDerivable(unittest.TestCase):
+    """Guards the derivation: a walker that found nothing would pass everything below."""
+
+    def test_every_group_is_found_with_its_keys(self):
+        self.assertEqual(set(GROUP_KEYS), set(admin._FACET_GROUPS), GROUP_KEYS.keys())
+        want = {"core": {"name", "url", "api_key", "api_key_clear", "paid", "max_concurrent",
+                         "discovery_interval_s", "orig", "type", "host_row"},
+                "models": {"models_allow", "models_deny", "models_extra"},
+                "llm": {"decision_models", "chat_only", "serverless_only", "local",
+                        "model_context", "model_pricing"},
+                "comfy": {"comfy_input_dir", "auto_restart", "self_retries", "max_wait",
+                          "poll_interval", "stuck_after_s", "restart_cooldown_s"},
+                "cloud": {"cloud_max_wait", "cloud_poll_interval"},
+                "arliai": {"max_image_pixels"},
+                "runpod": {"volume", "rp_max_wait", "rp_poll_interval", "queue_max_s",
+                           "cost_per_hour"},
+                "anthropic": {"auth_mode", "models"},
+                "power": {"power_ssh", "power_ssh_port", "power_script"},
+                "managed": {"host", "host_managed", "remote_port", "svc_setup", "svc_start",
+                            "svc_health"}}
+        for g, keys in want.items():
+            self.assertEqual(GROUP_KEYS[g], keys, g)
+        self.assertEqual([k for ks in GROUP_KEYS.values() for k in ks if k.startswith("thunder")], [])
+
+
+class EveryCarriedFieldRenderedOnce(unittest.TestCase):
+    def test_rendered_fields_match_the_posted_groups_exactly(self):
         for t in TYPES:
-            for edit in (True, False):
-                html = _render(t, edit)
-                fm = _FormMap(html)
-                for key in sorted(SAVE_KEYS):
-                    if key == "orig" and not edit:
-                        # the rename anchor: emitted only when editing, by design
-                        self.assertNotIn("orig", fm.fields, f"{t}/add")
-                        continue
-                    n = len(fm.fields.get(key, []))
-                    self.assertEqual(n, 1, f"{t}/{'edit' if edit else 'add'}: "
-                                           f"'{key}' rendered {n}× (expected 1)")
+            html = _render(t)
+            groups = _groups_posted(html)
+            self.assertIn("core", groups, t)
+            self.assertNotIn("managed", groups, t)            # never rendered in phase 5a
+            fields = _Fields(html).fields
+            want = set().union(*(GROUP_KEYS[g] for g in groups)) - HIDDEN
+            if t == "arliai":
+                want.discard("cloud_poll_interval")             # synchronous: no polling
+            if t in admin.adapters.BILLING_TYPES:
+                want.discard("paid")        # shown checked + disabled; the save forces it
+                self.assertIn('name="paid" value="1" checked disabled', html, t)
+            rendered = {k for k in fields if not k.startswith("smp_")} - HIDDEN
+            self.assertEqual(rendered - {"paid"} if t in admin.adapters.BILLING_TYPES else rendered,
+                             want, f"{t}: rendered vs read for groups {groups}")
+            for k in rendered | HIDDEN:
+                self.assertEqual(fields.get(k), 1, f"{t}: '{k}' rendered {fields.get(k)}×")
 
-    def test_sampling_inputs_appear_once(self):
-        # Not derivable from backend_save (built from _SAMPLING_FIELDS), so checked
-        # against the renderer that owns them.
+    def test_sampling_inputs_appear_once_exactly_where_the_group_is_posted(self):
         names = re.findall(r'name="(smp_[^"]+)"', admin._sampling_inputs(None))
         self.assertTrue(names)
         for t in TYPES:
-            fm = _FormMap(_render(t, True))
+            html = _render(t)
+            fields = _Fields(html).fields
+            on = "sampling" in _groups_posted(html)
             for nm in names:
-                self.assertEqual(len(fm.fields.get(nm, [])), 1, f"{t}: {nm}")
+                self.assertEqual(fields.get(nm, 0), 1 if on else 0, f"{t}: {nm}")
 
-
-
-class PanesAndTabs(unittest.TestCase):
-    def test_every_field_sits_in_exactly_one_pane(self):
+    def test_model_filters_for_every_type(self):
+        # they filter a ComfyUI checkpoint list just as an LLM catalog
         for t in TYPES:
-            for edit in (True, False):
-                fm = _FormMap(_render(t, edit))
-                for name, spots in fm.fields.items():
-                    if name == "orig":
-                        continue          # a hidden input, outside the tabbed area
-                    panes = {p for p, _ in spots}
-                    self.assertEqual(len(panes), 1, f"{t}: {name} in panes {panes}")
-                    self.assertIsNotNone(panes.pop(), f"{t}: {name} sits in no pane")
+            fields = _Fields(_render(t)).fields
+            for key in ("models_allow", "models_deny", "models_extra"):
+                self.assertEqual(fields.get(key), 1, f"{t}: {key}")
+        html = _render("comfyui")
+        self.assertIn("healthy with no", html)          # the failure mode worth naming
 
-    def test_every_pane_has_a_button_and_vice_versa(self):
-        for t in TYPES:
-            fm = _FormMap(_render(t, True))
-            self.assertEqual(sorted(fm.panes), ["behavior", "general", "models", "type"])
-            self.assertEqual(sorted(fm.tabs), sorted(fm.panes))
-            self.assertEqual(len(fm.panes), len(set(fm.panes)))
-
-    def test_the_type_tab_is_named_after_the_type(self):
-        # Hidden for openai (it has no pane content of its own); named for the rest —
-        # a button whose label never changes would send the operator to an empty pane.
-        want = {"openai": None, "comfyui": "ComfyUI", "meshy": "Cloud task API",
-                "tripo": "Cloud task API", "anthropic": "Anthropic"}
-        for t, label in want.items():
-            html = _render(t, True)
-            m = re.search(r'<button[^>]*id="btab-type"([^>]*)>([^<]*)</button>', html)
-            self.assertIsNotNone(m, t)
-            attrs, text = m.group(1), m.group(2)
-            if label is None:
-                self.assertIn("display:none", attrs, t)
-            else:
-                self.assertNotIn("display:none", attrs, t)
-                self.assertEqual(text, label, t)
-
-    def test_general_is_the_pane_the_server_renders_open(self):
-        # The JS restores the last tab, but a browser with no JS (or a first visit)
-        # must land on a pane that is actually visible.
-        html = _render("comfyui", True)
-        self.assertIn('<div class="bpane" data-btab="general">', html)
-        for other in ("models", "behavior", "type"):
-            self.assertIn(f'<div class="bpane" data-btab="{other}" style="display:none">', html)
-
-    def test_panes_are_always_present_never_conditional(self):
-        # THE invariant: an absent input is "cleared" to backend_save. Whatever the type,
-        # all four panes and every saved key are in the DOM — visibility is CSS only.
-        for t in TYPES:
-            html = _render(t, True)
-            self.assertEqual(html.count('class="bpane"'), 4, t)
-            for key in ("auth_mode", "models",
-                        "cloud_max_wait", "self_retries", "chat_only"):
-                self.assertIn(f'name="{key}"', html, f"{t}: {key} missing entirely")
-
-
-class ModelFilterFields(unittest.TestCase):
-    def test_present_for_every_type_and_never_type_hidden(self):
-        for t in TYPES:
-            for edit in (True, False):
-                fm = _FormMap(_render(t, edit))
-                for key in ("models_allow", "models_deny"):
-                    spots = fm.fields.get(key, [])
-                    self.assertEqual(len(spots), 1, f"{t}: {key}")
-                    pane, btype = spots[0]
-                    self.assertEqual(pane, "models", f"{t}: {key} in pane {pane}")
-                    self.assertIsNone(btype, f"{t}: {key} sits in a {btype}-only block")
-
-    def test_the_hint_says_what_an_empty_result_means(self):
-        html = _render("comfyui", True)
-        self.assertIn("model whitelist / blacklist", html)
-        self.assertIn("blacklist", html)
-        self.assertIn("healthy with no models", html)   # the failure mode worth naming
+    def test_power_group_where_set_or_on_a_local_comfyui(self):
+        self.assertIn("power", _groups_posted(admin._facet_form(
+            {"name": "c", "type": "comfyui", "url": "http://x:8188"}, ROW)))
+        self.assertNotIn("power", _groups_posted(admin._facet_form(
+            {"name": "o", "type": "openai", "url": "http://x:8080"}, ROW)))
+        self.assertIn("power", _groups_posted(admin._facet_form(
+            {"name": "o", "type": "openai", "url": "http://x:8080", "power_ssh": "r@h"}, ROW)))
 
 
 class FilterBadge(unittest.TestCase):
-    """`models_filtered` is written by main's discovery; the console only reads it. It
+    """'models_filtered' is written by main's discovery; the console only reads it. It
     must survive the key being absent (an older gateway, a backend with no filter) and
     must make "matches nothing" impossible to miss — that backend stays healthy and
-    routes nothing, which no other badge in the list would show."""
+    routes nothing, which no other badge would show."""
 
     def test_absent_or_malformed_renders_nothing(self):
         for v in (None, {}, {"kept": None, "total": 3}, "12/340", {"total": 3}):
@@ -311,21 +257,17 @@ class FilterBadge(unittest.TestCase):
 
 
 class _Req:
-    """Enough of a Request for `_form()`: it reads the raw body and parses it itself."""
+    """Enough of a Request for '_form()': it reads the raw body and parses it itself."""
 
-    def __init__(self, form: dict):
+    def __init__(self, form):
         self._body = urlencode(form).encode()
+        self.query_params = {}
 
     async def body(self):
         return self._body
 
 
-class SaveRoundtrip(unittest.TestCase):
-    """Rendered → posted → stored → rendered again, on a temp store. The two new keys
-    are read outside the cloud branch (which strips the ComfyUI-only keys), so they have
-    to survive for EVERY type — including meshy/tripo, where a misplaced read would drop
-    them silently on the way to the DB."""
-
+class _StoreCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -336,85 +278,136 @@ class SaveRoundtrip(unittest.TestCase):
         for cb in ("_apply_backends", "_apply_chat_aliases"):
             self.addCleanup(setattr, admin, cb, getattr(admin, cb))
             setattr(admin, cb, lambda: None)
+        store.create_backend_host("box", "192.168.8.40")
 
     def _save(self, form):
         return asyncio.run(admin.backend_save(_Req(form)))
 
+    def _post_form(self, html: str, **over) -> list:
+        """The fields a browser would submit from a rendered facet form (text values as
+        rendered, checked boxes, selected options), with 'over' replacing values."""
+        p = _Fields(html)
+        out, seen = [], set()
+        for tag, a in p.tags:
+            n = a.get("name")
+            if not n or tag not in ("input", "textarea", "select") or "disabled" in a:
+                continue
+            if a.get("type") == "checkbox" and "checked" not in a:
+                continue
+            seen.add(n)
+            out.append((n, over.pop(n) if n in over else a.get("value", "")))
+        out += list(over.items())
+        return out
+
+
+class SaveRoundtrip(_StoreCase):
+    """Rendered → posted → stored → rendered again, for EVERY facet type: what the tab
+    shows is what a Save stores, and a field blanked there is cleared."""
+
     def test_filters_are_stored_and_cleared_for_every_type(self):
         for t in TYPES:
-            self._save({"name": f"b-{t}", "type": t, "url": "http://x:1",
-                        "models_allow": " gpt-*, claude-* ", "models_deny": "*-embed"})
+            url = "https://api.runpod.ai/v2/abc" if t == "runpod" else "http://x:1"
+            store.upsert_backend({"name": f"b-{t}", "type": t, "url": url}, host_row="box")
+            html = admin._facet_form(store.get_backend(f"b-{t}", t), store.get_backend_host("box"))
+            r = self._save(self._post_form(html, models_allow=" gpt-*, claude-* ",
+                                           models_deny="*-embed"))
+            self.assertEqual(r.status_code, 303, t)
             b = store.get_backend(f"b-{t}", t)
             self.assertEqual(b["models_allow"], "gpt-*, claude-*", t)   # stripped
             self.assertEqual(b["models_deny"], "*-embed", t)
-            # and the values come back into the form the operator sees next
-            html = admin._backend_form(b, [])
-            self.assertIn('name="models_allow" value="gpt-*, claude-*"', html)
-            self.assertIn('name="models_deny" value="*-embed"', html)
+            html = admin._facet_form(b, store.get_backend_host("box"))
+            self.assertRegex(html, r'name="models_allow" value="gpt-\*, claude-\*"')
             # blank clears the key entirely — never an empty glob that matches nothing
-            self._save({"name": f"b-{t}", "type": t, "url": "http://x:1",
-                        "orig": f"{t}:b-{t}", "models_allow": "", "models_deny": "  "})
+            r = self._save(self._post_form(html, models_allow="", models_deny="  "))
+            self.assertEqual(r.status_code, 303, t)
             b = store.get_backend(f"b-{t}", t)
             self.assertNotIn("models_allow", b, t)
             self.assertNotIn("models_deny", b, t)
 
 
+class _Tabs(HTMLParser):
+    def __init__(self, html):
+        super().__init__(convert_charrefs=True)
+        self.tabs, self.panes, self.ids, self.fors, self.btns = [], {}, [], [], []
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if a.get("data-tab") and "btab" in (a.get("class") or ""):
+            self.tabs.append(a["data-tab"])
+            self.btns.append((tag, a))
+        if a.get("data-btab"):
+            self.panes[a["data-btab"]] = a.get("style") or ""
+        if a.get("id"):
+            self.ids.append(a["id"])
+        if tag == "label" and a.get("for"):
+            self.fors.append(a["for"])
+
+
+class DetailTabs(_StoreCase):
+    def _detail(self, tab=""):
+        for t in ("openai", "comfyui", "anthropic"):
+            if store.get_backend("box", t) is None:
+                store.upsert_backend({"name": "box", "type": t, "url": ""}, host_row="box")
+        return admin._backend_detail(store.get_backend_host("box"), {}, tab)
+
+    def test_every_pane_has_a_button_and_vice_versa(self):
+        p = _Tabs(self._detail())
+        self.assertEqual(sorted(p.tabs), sorted(p.panes))
+        self.assertEqual(len(p.tabs), len(set(p.tabs)))
+        self.assertEqual(sorted(p.tabs), sorted(["general", "f:anthropic:box",
+                                                 "f:comfyui:box", "f:openai:box"]))
+
+    def test_general_is_the_pane_the_server_renders_open(self):
+        # The JS restores the last tab, but a first visit (or no JS) must land on a pane
+        # that is actually visible — and a redirect's ?tab= on THAT pane.
+        p = _Tabs(self._detail())
+        self.assertEqual(p.panes["general"], "")
+        self.assertTrue(all("display:none" in s for k, s in p.panes.items() if k != "general"))
+        html = self._detail("f:comfyui:box")
+        p = _Tabs(html)
+        self.assertEqual(p.panes["f:comfyui:box"], "")
+        self.assertIn("display:none", p.panes["general"])
+        self.assertIn('data-tab-init="f:comfyui:box"', html)
+        self.assertNotIn("data-tab-init", self._detail("f:nope:x"))   # unknown: ignored
+
+    def test_buttons_never_submit_a_form(self):
+        for tag, a in _Tabs(self._detail()).btns:
+            self.assertEqual((tag, a.get("type")), ("button", "button"))
+
+    def test_ids_are_unique_and_every_label_points_at_one(self):
+        # several forms post the same names: a derived id 'fld-<name>' repeated would
+        # tie every label to the first form's input (_scope_ids)
+        p = _Tabs(self._detail())
+        dup = {i for i in p.ids if p.ids.count(i) > 1}
+        self.assertEqual(dup, set())
+        self.assertEqual([f for f in p.fors if f not in p.ids], [])
+
+
 class TabScript(unittest.TestCase):
     """The tab switching is client-side, and every way it can break is silent in the
     browser: a script the live morph never inserts, a hook that lets the morph reset the
-    open tab on every tick, or a <button> that submits the form because nobody wrote
-    type=button."""
+    open tab on every tick, a redirect's tab that never wins (or wins forever)."""
 
     def test_tab_js_is_on_every_page(self):
-        # It must already be there before the form can arrive: `adopt()` strips scripts
-        # out of everything the morph inserts.
         self.assertIn(admin._TABS_JS, admin._page("T", "<p>x</p>", "backends", refresh=4))
         self.assertIn(admin._TABS_JS, admin._page("T", "<p>x</p>", "backends"))
 
     def test_tab_js_registers_a_post_morph_hook(self):
-        # The Backends page is live while draining or scanning, and the morph rewrites
-        # every inline style from the server's HTML — which always renders General.
         self.assertIn("gwLiveHooks.push", admin._TABS_JS)
         self.assertIn("window.gwBackendTab", admin._TABS_JS)
 
+    def test_redirect_tab_wins_once_then_leaves_the_url(self):
+        js = admin._TABS_JS
+        self.assertIn("data-tab-init", js)
+        self.assertIn("history.replaceState", js)
+        # read once at load (outside apply(), which every tick runs)
+        self.assertLess(js.index("data-tab-init"), js.index("apply();window.gwLiveHooks"))
+        self.assertNotIn("data-tab-init", js[js.index("function apply()"):js.index("window.gwBackendTab")])
+
     def test_tab_js_is_es5(self):
-        for bad in ("=>", "let ", "const ", "`"):
+        for bad in ("=>", "let ", "const ", chr(96)):
             self.assertNotIn(bad, admin._TABS_JS, f"{bad!r} is not ES5")
-
-    def test_buttons_never_submit_the_form(self):
-        html = _render("comfyui", True)
-        for m in re.finditer(r"<button[^>]*class=\"btab[^\"]*\"[^>]*>", html):
-            self.assertIn('type="button"', m.group(0))
-
-    def test_label_id_never_lands_inside_a_handler(self):
-        # `_field` adds id="fld-<name>" to the control's start tag. The type select's
-        # onchange holds a `>` (`indexOf(…)>=0`), and a tag regex that stopped at the
-        # first `>` wrote the id INTO the handler — its `"` ended the attribute there,
-        # so switching the type toggled nothing (no block, no tab) and said nothing.
-        class _Sel(HTMLParser):
-            def __init__(self, html):
-                super().__init__(convert_charrefs=True)
-                self.attrs = {}
-                self.feed(html)
-
-            def handle_starttag(self, tag, attrs):
-                a = dict(attrs)
-                if tag == "select" and a.get("name") in ("type", "host_managed"):
-                    self.attrs[a["name"]] = a
-        sel = _Sel(_render("comfyui", True)).attrs
-        self.assertEqual(sel["type"].get("id"), "fld-type")
-        self.assertIn("gwBackendTab", sel["type"]["onchange"])   # the handler's tail
-        self.assertNotIn("fld-type", sel["type"]["onchange"])
-        self.assertEqual(sel["host_managed"].get("id"), "fld-host_managed")
-        self.assertIn("readOnly", sel["host_managed"]["onchange"])
-
-    def test_type_select_drives_blocks_and_the_type_tab(self):
-        js = admin._type_select("comfyui")
-        self.assertIn("data-btype", js)          # the blocks that live in shared panes
-        self.assertIn("btab-type", js)           # …and the tab button's own label
-        self.assertIn("gwBackendTab", js)        # …then re-apply the active tab
-        for anchor in ("cloudopts", "comfyopts", "llmopts", "anthopts"):
-            self.assertIn(anchor, js)            # the historic id blocks still switch
 
 
 if __name__ == "__main__":

@@ -155,7 +155,9 @@ class GatewayCredentials(unittest.TestCase):
             self.assertEqual(response.status_code, 200, response.text)
 
     def test_config_backend_editor_keeps_client_oauth_and_model_ids(self):
-        """Saving a YAML backend must not silently change its auth identity or models."""
+        """Saving a backend must not silently change its auth identity or models: its tab
+        shows the stored client-OAuth mode and model ids (backends v2 phase 5a: every
+        backend is a store facet — the config-backend fallback of the editor is gone)."""
         class Fields(HTMLParser):
             def __init__(self):
                 super().__init__()
@@ -187,6 +189,9 @@ class GatewayCredentials(unittest.TestCase):
         self.addCleanup(restore)
         main.store._MASTER_KEY = os.urandom(32)
         main.store.init(os.path.join(tmp.name, "store.db"))
+        main.store.upsert_backend({"name": "seat", "type": "anthropic",
+                                   "url": "https://api.anthropic.com", "auth_mode": "passthrough",
+                                   "models": ["claude-sonnet-test"]})
         response = asyncio.run(main.admin._backends_view({"edit": "anthropic:seat"}))
         fields = Fields()
         fields.feed(response.body.decode())

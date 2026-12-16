@@ -28,7 +28,9 @@ class NanoBackends(_Fixture):
         response = self.post("/ui/backends/save", form)
         self.assertEqual(response.status_code, 303, response.text)
         saved = store.get_backend("nano", "nanogpt")
-        self.assertEqual(saved["url"], nanogpt.URL)
+        # backends v2 phase 5a: the vendor base is DERIVED at runtime, never stored
+        self.assertEqual(saved["url"], "")
+        self.assertEqual(store.derive_facet_url("", "nanogpt"), nanogpt.URL)
         self.assertTrue(saved["paid"])
         response = self.post("/ui/backends/save", {
             **form, "orig": "nanogpt:nano", "max_concurrent": "1.5"})
@@ -40,7 +42,8 @@ class NanoBackends(_Fixture):
         response = self.post("/ui/backends/save", {
             "name": "nano", "type": "nanogpt", "url": "https://api.meshy.ai"})
         self.assertEqual(response.status_code, 303)
-        self.assertEqual(store.get_backend("nano", "nanogpt")["url"], nanogpt.URL)
+        # another vendor's base on a vendor facet is never kept: blank → its own derived
+        self.assertEqual(store.get_backend("nano", "nanogpt")["url"], "")
         response = self.post("/ui/backends/save", {
             "name": "custom", "type": "openai", "url": "https://custom.example/v1"})
         self.assertEqual(response.status_code, 303)
@@ -66,10 +69,13 @@ class NanoBackends(_Fixture):
                 self.assertIsNone(store.get_backend("timing", "nanogpt"))
 
     def test_one_backend_editor_exposes_text_and_media_with_one_key(self):
-        response = self.c.get("/ui/backends?new=1&type=nanogpt&url=" + nanogpt.URL)
+        # the facet's own tab (backends v2 phase 5a): one form, text AND media fields
+        store.upsert_backend({"name": "nano", "type": "nanogpt", "url": ""})
+        response = self.c.get("/ui/backends?b=nano&tab=f:nanogpt:nano")
+        self.assertEqual(response.status_code, 200)
         controls = _Controls(response.text)
-        self.assertEqual(controls.types.count("nanogpt"), 1)
-        self.assertNotIn("nanogpt_media", controls.types)
+        self.assertEqual(controls.options.count("nanogpt"), 1)     # the "+ add facet" list
+        self.assertNotIn("nanogpt_media", controls.options)
         for name in ("chat_only", "smp_temperature", "cloud_max_wait", "cloud_poll_interval"):
             self.assertIn(name, controls.fields)
         self.assertEqual(controls.names.count("api_key"), 1)

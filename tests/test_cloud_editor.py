@@ -63,15 +63,16 @@ class CloudBackendUrl(unittest.TestCase):
     a Tripo backend saved with api.meshy.ai only shows up as an auth error at discovery,
     naming the wrong vendor."""
 
-    def test_provider_url_for(self):
-        self.assertEqual(admin._provider_url_for("tripo", meshy.URL), tripo.URL)   # kind switched
-        self.assertEqual(admin._provider_url_for("tripo", ""), tripo.URL)          # blank → filled
-        self.assertEqual(admin._provider_url_for("tripo", "https://my.proxy"),
-                         "https://my.proxy")                                    # typed → kept
-        self.assertEqual(admin._provider_url_for("meshy", tripo.URL), meshy.URL)
-        self.assertEqual(admin._provider_url_for("comfyui", "http://gpu:8188"), "http://gpu:8188")
-        self.assertEqual(admin._provider_url_for("comfyui", ""), "")               # never touched
-        self.assertEqual(admin._provider_url_for("tripo", tripo.URL), tripo.URL)   # already right
+    def test_vendor_url_is_derived_not_typed(self):
+        # The editor used to autofill the vendor base into the url field (and replace
+        # another vendor's). Since backends v2 phase 5a a cloud facet stores NO url: the
+        # vendor's base is derived (store.derive_facet_url), whatever the address says,
+        # and a typed proxy is an override the save keeps.
+        import store
+        for mod in (meshy, tripo):
+            self.assertEqual(store.derive_facet_url("", mod.KIND), mod.URL)
+            self.assertEqual(store.derive_facet_url("10.0.0.9", mod.KIND), mod.URL)
+        self.assertEqual(store.derive_facet_url("", "comfyui"), "")                # no default
 
 
 class CloudEditor(unittest.TestCase):

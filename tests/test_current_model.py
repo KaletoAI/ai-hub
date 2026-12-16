@@ -368,21 +368,20 @@ class Console(_MainCase):
         self.assertEqual(admin._loaded_text(None), "")
 
     def test_backends_list_gets_plain_text(self):
-        # the Backends list's sub line is escaped by _item — markup would render as tags
+        # the Backends table's facet tooltip (a title attribute) and the facet tab's
+        # status line are TEXT (escaped) — markup would render as literal tags
         plain = admin._loaded_text([_ent("bge-m3", kind="embedding"), _ent("gemma")], html=False)
         self.assertEqual(plain, "bge-m3 (embedding), gemma")
         self.assertEqual(admin._loaded_text([], html=False), "nothing loaded")
-        info = {"backends": [{"name": "a", "type": "openai", "enabled": True, "healthy": True,
-                              "url": "http://a", "models": 2, "loaded": [_ent("gemma")]}]}
-        saved = admin._gateway_info
-        admin._gateway_info = lambda: info
-        try:
-            page = asyncio.run(admin.backends_page(_Req()))
-        finally:
-            admin._gateway_info = saved
-        body = page.body.decode() if hasattr(page, "body") else str(page)
-        self.assertIn("· loaded gemma", body)
-        self.assertNotIn("&lt;b&gt;", body)
+        b = {"name": "a", "type": "openai", "enabled": True, "healthy": True,
+             "url": "http://a", "models": 2, "loaded": [_ent("gemma")]}
+        self.assertIn("loaded gemma", admin._facet_facts(b))
+        sym = admin._facet_symbol(b, {"name": "a", "type": "openai"})
+        self.assertIn("loaded gemma", sym)
+        self.assertNotIn("&lt;b&gt;", sym)
+        status = admin._facet_status(b, {"name": "a", "type": "openai"})
+        self.assertIn("loaded gemma", status)
+        self.assertNotIn("&lt;b&gt;", status)
 
     def test_dashboard_panel_shows_the_loaded_model(self):
         html = admin._dash_backends([{"name": "a", "type": "openai", "enabled": True, "healthy": True,

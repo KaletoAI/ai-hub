@@ -66,8 +66,8 @@ class KeyField(unittest.TestCase):
         return asyncio.run(admin.backend_save(_Req({**base, **form})))
 
     def test_stored_key_is_never_rendered(self):
-        html = admin._backend_form({"name": "tg", "type": "openai", "url": "u",
-                                    "api_key": "tgp_v1_SECRET"}, [])
+        html = admin._facet_form({"name": "tg", "type": "openai", "url": "u",
+                                  "api_key": "tgp_v1_SECRET"}, {"name": "tg", "address": ""})
         self.assertNotIn("tgp_v1_SECRET", html)
         self.assertRegex(html, r'type="password" name="api_key" value=""')
         self.assertIn("set — blank keeps it", html)
@@ -82,7 +82,9 @@ class KeyField(unittest.TestCase):
         self._save(orig="openai:tg", api_key="", api_key_clear="1")
         self.assertNotIn("api_key", store.get_backend("tg", "openai"))
 
-    def test_config_backend_keeps_its_key_on_first_save(self):
+    def test_the_key_stays_out_of_the_summary(self):
+        # (The "first Save of a config backend copies its key from the live backend"
+        # path is gone with backends v2 phase 5a — every backend is a store facet.)
         cfg = {"name": "tg", "type": "openai", "url": "https://api.together.xyz",
                "api_key": "from-config"}
         main.config_backends = [cfg]
@@ -90,8 +92,6 @@ class KeyField(unittest.TestCase):
         summary = next(b for b in main.gateway_info()["backends"] if b["name"] == "tg")
         self.assertNotIn("api_key", summary)                  # the secret stays out of the summary
         self.assertTrue(summary.get("api_key_set"))
-        self._save(orig="openai:tg", api_key="")
-        self.assertEqual(store.get_backend("tg", "openai")["api_key"], "from-config")
 
 
 if __name__ == "__main__":

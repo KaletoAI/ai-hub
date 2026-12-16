@@ -536,6 +536,51 @@ def _legacy_put(c, f: dict) -> None:
               (f["name"], f.get("type", "openai"), json.dumps(f), int(time.time())))
 
 
+# ── Derived facet URL (backends v2 phase 5) ──────────────────────────────────────
+# A facet's url may be stored BLANK: it is then derived from its row's address and its
+# type — at runtime (main.rebuild_backends, on its fresh per-rebuild dicts; never
+# written back), in the console (shown grey as the url field's placeholder) and on Save
+# (a typed url equal to the derived one is stored blank). Vendor APIs ignore the
+# address; a LAN box gets the port its server listens on; anything else has no default
+# ("" — the url must then be typed). VENDOR_URLS mirrors adapters' CLOUD_MODULES[k].URL
+# (store stays dependency-free; test_backends_console pins the two equal) + anthropic.
+VENDOR_URLS = {"anthropic": "https://api.anthropic.com",
+               "meshy": "https://api.meshy.ai", "tripo": "https://openapi.tripo3d.ai",
+               "arliai": "https://api.arliai.com", "nanogpt": "https://api.nano-gpt.com/api",
+               "venice": "https://api.venice.ai/api", "wiro": "https://llm.wiro.ai",
+               "lulabs": "https://lu-labs.ai/api/inference"}
+# The LAN servers' ports — what every stored LAN url used (llama-swap / llama.cpp / vLLM
+# behind :8080 without a path prefix, ComfyUI :8188); other ports are an override.
+LAN_PORTS = {"openai": 8080, "comfyui": 8188}
+_LAN_SUFFIXES = (".local", ".lan", ".home", ".internal", ".home.arpa")
+
+
+def _lan_name(a: str) -> bool:
+    """An IP, a bare host name or a LAN domain — where an OpenAI-compatible server is a
+    LAN box on :8080. A public name (api.together.xyz) has no default."""
+    return _is_ip(a) or "." not in a or a.lower().endswith(_LAN_SUFFIXES)
+
+
+def derive_facet_url(address: str, btype: str) -> str:
+    """The url a facet of 'btype' on a backend at 'address' gets when it stores none;
+    "" = no default (the url must be typed). Pure."""
+    t = str(btype or "openai")
+    if t in VENDOR_URLS:
+        return VENDOR_URLS[t]
+    a = str(address or "").strip() if isinstance(address, str) else ""
+    if not a or any(c in a for c in " /?#@") or t not in LAN_PORTS:
+        return ""
+    if _is_ip(a) and ":" in a.strip("[]"):
+        host = "[" + a.strip("[]") + "]"                    # IPv6 literal
+    elif ":" in a:
+        return ""                                          # host:port — not an address
+    else:
+        host = a
+    if t == "openai" and not _lan_name(a):
+        return ""
+    return f"http://{host}:{LAN_PORTS[t]}"
+
+
 def list_backends() -> list:
     """Every backend as a flat dict (api_key decrypted), ordered by (name, type)."""
     with _conn() as c:

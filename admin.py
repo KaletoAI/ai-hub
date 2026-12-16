@@ -50,23 +50,6 @@ import store
 logger = logging.getLogger(__name__)
 
 
-# Recommended provider bases for the unified backend editor.
-def _provider_urls() -> dict:
-    return {k: m.URL for k, m in adapters.CLOUD_MODULES.items()}
-
-
-def _provider_url_for(new_type: str, url: str) -> str:
-    """Fill a blank provider base or replace another provider's recommended base.
-
-    Operator-supplied proxies and arbitrary OpenAI-compatible URLs remain untouched.
-    The type-select handler mirrors this rule; Save remains the authority.
-    """
-    urls = _provider_urls()
-    if new_type in urls and (not url or any(k != new_type and url == u
-                                          for k, u in urls.items())):
-        return urls[new_type]
-    return url
-
 _MODEL_EXTS = (".safetensors", ".gguf", ".ckpt", ".pt", ".pth", ".bin", ".sft", ".onnx")
 _LOADER_HINTS = ("loader", "checkpoint", "unet", "clip", "vae", "lora", "gguf", "controlnet")
 
@@ -189,8 +172,6 @@ _ui_locked: Callable[[], bool] = lambda: False
 _admin_credential_exists: Callable[[], bool] = lambda: True
 # users-after-the-change → refusal code (see _USER_REFUSALS) or None.
 _admin_change_refusal: Callable[[list], Optional[str]] = lambda users_after: None
-# (name, type) → the live backend's api_key (config or store), never rendered.
-_backend_api_key: Callable[[str, str], Optional[str]] = lambda name, typ: None
 # (admin name, is_master) → fingerprint of that admin's CURRENT credential, None = no
 # longer an admin. Sessions carry it, so revoking the credential revokes them.
 _admin_session_tag: Callable[[Optional[str], bool], Optional[str]] = lambda name, master: None
@@ -437,6 +418,15 @@ pre.err{white-space:pre-wrap;word-break:break-word;background:#1a1113;border:1px
 td.acts{white-space:nowrap;text-align:right;width:1%}
 td.acts .btn{margin:0 0 0 6px}
 tr.sel td{background:var(--sel)}
+tr.brow{position:relative;cursor:pointer}
+tr.brow:hover td{background:var(--hover)}
+tr.brow.sel td{background:var(--sel)}
+a.rowlink{color:var(--text-hi);font-weight:600;text-decoration:none}
+a.rowlink::after{content:"";position:absolute;inset:0}
+a.fdots{position:relative;z-index:1;color:inherit;text-decoration:none}
+.ffacet{white-space:nowrap;margin-right:10px;font-size:12px}
+.fdot{margin-right:3px}.fdot.ok{color:var(--ok)}.fdot.bad{color:var(--bad)}
+.fdot.off{color:var(--muted)}.fdot.warn{color:var(--warn)}
 .item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 4px;border-bottom:1px solid var(--line)}
 .item.sel{background:var(--sel)}
 .item-main{min-width:0}
@@ -502,6 +492,7 @@ table.sortable th .sind{margin-left:4px;color:#5fb8c8;font-size:10px}
 /* Backend form tabs: one form, four panes, only display switched (_TABS_JS). */
 .btabs{display:flex;flex-wrap:wrap;gap:2px;margin:0 0 12px;border-bottom:1px solid var(--line)}
 .btab{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--dim);font:inherit;font-size:13px;height:auto;padding:7px 12px;width:auto;cursor:pointer}
+.btabs select.addsel{width:auto;flex:none;height:28px;margin:0 0 4px 8px;align-self:center;font-size:12px}
 .btab:hover{color:var(--text-hi);background:var(--hover)}
 .btab.on{color:#fff;border-bottom-color:var(--accent)}
 details.optblock{border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:0 0 12px}
@@ -692,22 +683,23 @@ _SORT_JS = ("<script>(function(){"
             "})();</script>")
 
 
-# The backend form's tabs (General / Models / Behavior / <type>). Client-side only:
-# ONE <form> holds every pane and only `display` is switched, because a pane rendered
-# conditionally would drop its inputs from the POST and `backend_save` reads an absent
-# field as "cleared" — switching tabs would silently wipe what the other tabs hold.
+# The backend detail's tabs (General + one per facet, see _backend_detail). Client-side
+# only: every pane is in the DOM and only `display` is switched — each pane holds its own
+# form, and a pane rendered conditionally would have to be fetched (or its form lost).
 #
-# Three things this has to survive, all of them silent when they break:
-#   · the live morph. The Backends page can be live (draining, a running scan) and the
-#     morph rewrites every inline `style` from the server's HTML, which always renders
-#     General. So the choice lives in sessionStorage and a gwLiveHooks entry re-applies
-#     it after every tick — the same pattern the sort and filter hooks use.
+# Four things this has to survive, all of them silent when they break:
+#   · the live morph. An open backend keeps the page live, and the morph rewrites every
+#     inline `style` from the server's HTML, which renders the first tab. So the choice
+#     lives in sessionStorage and a gwLiveHooks entry re-applies it after every tick —
+#     the same pattern the sort and filter hooks use.
 #   · the <script> rule: the morph never INSERTS a script, so this must already be on
-#     the page before the form can arrive. It is emitted by `_page()` for every view
-#     (it is inert where there is no #btabs) rather than from the form's own markup.
-#   · a tab that disappears. The <type> tab is hidden for openai, so a type switch can
-#     remove the tab the operator is standing on; `apply()` then falls back to General
-#     instead of leaving the form apparently empty.
+#     the page before a detail can arrive. It is emitted by `_page()` for every view
+#     (it is inert where there is no #btabs) rather than from the detail's own markup.
+#   · a tab that disappears (a facet removed, another backend opened): `apply()` falls
+#     back to General instead of leaving the pane apparently empty.
+#   · a redirect that names its tab (`?tab=`, rendered as #btabs[data-tab-init]): it wins
+#     over the remembered tab ONCE, at load — then it is taken out of the URL, so a live
+#     tick (which fetches location.href) and a reload no longer force it.
 # The click handler is delegated from `document`, so a form the morph brings in later
 # needs no re-binding at all. The choice is ALSO kept in a module variable, not only in
 # sessionStorage: a browser that refuses site data (private mode, a blocked origin) makes
@@ -730,6 +722,10 @@ _TABS_JS = ("<script>(function(){"
             "for(i=0;i<ps.length;i++){"
             "ps[i].style.display=ps[i].getAttribute('data-btab')===t?'':'none';}}"
             "window.gwBackendTab=apply;"
+            "var bar0=document.getElementById('btabs'),it=bar0?bar0.getAttribute('data-tab-init'):'';"
+            "if(it){set(it);try{history.replaceState(null,'',location.pathname+"
+            "location.search.replace(/([?&])tab=[^&]*&?/,'$1').replace(/[?&]$/,'')+location.hash);}"
+            "catch(e){}}"
             "document.addEventListener('click',function(e){var n=e.target;"
             "while(n&&n.getAttribute){"
             "if(n.getAttribute('data-tab')&&/(^|\\s)btab(\\s|$)/.test(n.className||'')){"
@@ -1054,6 +1050,9 @@ def _field(label: str, control: str, short: bool = False, wide: bool = False,
 _POST_ACTIONS = frozenset((
     "/ui/backends/delete", "/ui/backends/drain", "/ui/backends/undrain",
     "/ui/backends/restart", "/ui/backends/enable", "/ui/backends/runpod-probe",
+    # the backend detail: "+ facet" (the tab bar's select) and "Delete backend"
+    "/ui/backends/facet-add", "/ui/backends/host-delete", "/ui/backends/host-new",
+    "/ui/backends/host-save2",
     # backend power control: the row's buttons (do=off|on|status|cancel), the form's
     # key generation and host-key pin
     "/ui/backends/power", "/ui/backends/power-key", "/ui/backends/power-scan",
@@ -1968,54 +1967,254 @@ def _dice_box(name: str, on: bool, title: str) -> str:
 
 
 # ── Tab: Backends ───────────────────────────────────────────────────────────────
+#
+# Backends v2 phase 5a: ONE table of backends (store rows) on the left — no buttons in it,
+# one coloured symbol per facet — and the selected backend on the right as tabs: General
+# (the row: name, address, host limits, GPU policy) and one tab per facet, each its OWN
+# form with its own Save. Live while a backend is open: every form sits in a
+# [data-live-skip] subtree, the read-only status blocks stay outside it (keyed), so the
+# table and the status lines keep updating under an editor the morph never touches.
 
-def _type_tab_label(t: str) -> str:
-    """The type tab's caption for a backend type — "" for openai, whose settings all
-    live in the shared tabs (there is no openai-only pane, so the tab is hidden)."""
+# The type labels the table, the tab captions and the "+" select show.
+_FACET_TYPE_LABEL = {"openai": "OpenAI", "anthropic": "Anthropic", "comfyui": "ComfyUI",
+                     "runpod": "RunPod", "arliai": "ArliAI", "nanogpt": "NanoGPT",
+                     "venice": "Venice", "wiro": "wiro", "lulabs": "LU Labs",
+                     "meshy": "Meshy", "tripo": "Tripo"}
+
+
+def _facet_types() -> tuple:
+    """Every facet type the console can add, in the "+" select's order. Every cloud kind
+    comes from adapters.CLOUD_MODULES, so a new one appears without touching this."""
+    return ("openai", "anthropic", "comfyui", "runpod", *adapters.CLOUD_MODULES)
+
+
+def _facet_type_label(t: str) -> str:
+    return _FACET_TYPE_LABEL.get(t or "openai", str(t or "openai"))
+
+
+# Facet field groups: what one facet tab's form renders, and therefore what
+# backend_save may read. A field the form does not render is NOT submitted, and
+# backend_save reads an absent field as "cleared" — so the form posts the list of groups
+# it carries (hidden "groups") and the save touches only those; every other stored value
+# is kept as it is. "managed" (the managed-host attachment: host, remote_port,
+# local_port, svc_*, and the tunnel url) is never rendered by the console in phase 5a.
+# A POST without "groups" carries every group (the pre-phase-5 contract: one form with
+# every field — tests and scripts post that way).
+_FACET_GROUPS = ("core", "models", "llm", "sampling", "comfy", "cloud", "arliai",
+                 "runpod", "anthropic", "power", "managed")
+
+
+def _facet_managed(fac: dict) -> bool:
+    """A facet attached to a managed host: its 'host' FIELD names one (its tunnel url,
+    remote/local port and service fields then belong to that attachment)."""
+    h = str(fac.get("host") or "").strip()
+    return bool(h) and h in (_managed_host_entries() or {})
+
+
+def _facet_groups(fac: dict) -> tuple:
+    """The field groups the facet tab renders for this facet (never 'managed')."""
+    t = fac.get("type", "openai")
+    g = ["core", "models"]
+    if t == "openai" or t in adapters.DYNAMIC_CATALOG_TYPES:
+        g += ["llm", "sampling"]
     if t == "comfyui":
-        return "ComfyUI"
-    if t == "runpod":
-        return "RunPod"
-    if t == "arliai":
-        return "ArliAI Images"
-    if t == "nanogpt":
-        return "NanoGPT"
-    if t == "venice":
-        return "Venice"
-    if t == "wiro":
-        return "wiro"
-    if t == "lulabs":
-        return "LU Labs"
+        g.append("comfy")
     if t in adapters.CLOUD_TYPES:
-        return "Cloud task API"
+        g.append("cloud")
+    if t == "arliai":
+        g.append("arliai")
+    if t == "runpod":
+        g.append("runpod")
     if t == "anthropic":
-        return "Anthropic"
-    return ""
+        g.append("anthropic")
+    # power control: shown where it is set, and on a local ComfyUI (the eGPU case); its
+    # own group, so a facet that does not show it keeps whatever is stored
+    if str(fac.get("power_ssh") or "").strip() or (t == "comfyui" and not _facet_managed(fac)):
+        g.append("power")
+    return tuple(g)
 
 
-def _btab_bar(cur_type: str) -> str:
-    """The backend form's tab strip. Plain buttons (type=button — a bare <button> in a
-    form submits it), switched client-side by _TABS_JS; the type tab renames itself and
-    hides for openai, driven by the type select's own handler."""
-    lbl = _type_tab_label(cur_type)
-    out = ""
-    for key, txt in (("general", "General"), ("models", "Models"), ("behavior", "Behavior")):
-        on = " on" if key == "general" else ""
-        out += f'<button type="button" class="btab{on}" data-tab="{key}">{txt}</button>'
-    hide = "" if lbl else ' style="display:none"'
-    out += f'<button type="button" class="btab" data-tab="type" id="btab-type"{hide}>{_esc(lbl)}</button>'
-    return f'<div class="btabs" id="btabs">{out}</div>'
+def _posted_groups(f: dict) -> set:
+    """The groups a backend Save carries: the posted 'groups' list ('core' always);
+    every group when the POST names none (see _FACET_GROUPS)."""
+    if "groups" not in f:
+        return set(_FACET_GROUPS)
+    return ({g for g in str(f.get("groups") or "").split() if g in _FACET_GROUPS}
+            | {"core"})
 
 
-def _btype_block(types: str, cur_type: str, inner: str) -> str:
-    """A block that only applies to some backend types, inside a tab that is shown for
-    all of them. `types` is a space-separated list of types; the token `cloud` matches
-    every cloud kind. Rendered ALWAYS (only `display` is toggled, by the type select's
-    handler) — a field that is not submitted would silently clear its stored value."""
-    toks = types.split()
-    on = cur_type in toks or (cur_type in adapters.CLOUD_TYPES and "cloud" in toks)
-    style = "" if on else ' style="display:none"'
-    return f'<div data-btype="{types}"{style}>{inner}</div>'
+def _tab_key(fac: dict) -> str:
+    return f'f:{fac.get("type", "openai")}:{fac.get("name", "")}'
+
+
+def _bk_href(row: str, tab: str = "", msg: str = "") -> str:
+    """The Backends page with backend 'row' open (tab 'tab' first, a message)."""
+    q = f"/ui/backends?b={_q(row)}" if row else "/ui/backends"
+    if row and tab:
+        q += f"&tab={_q(tab)}"
+    if msg:
+        q += ("&" if row else "?") + "msg=" + _q(str(msg)[:600])
+    return q
+
+
+def _facet_row(bid: str) -> Optional[str]:
+    """The row (backend) facet 'type:name' is in, None when there is none."""
+    if not bid or not store.is_active():
+        return None
+    name, typ = _parse_bid(bid)
+    try:
+        return store.backend_host_of(name, typ)
+    except Exception as e:                              # noqa: BLE001 — a redirect, not the op
+        logger.warning(f"ui: backend row unreadable: {type(e).__name__}")
+        return None
+
+
+def _facet_back(bid: str, msg: str = "") -> RedirectResponse:
+    """A facet action's redirect: back to its backend and its tab."""
+    row = _facet_row(bid)
+    name, typ = _parse_bid(bid) if bid else ("", "")
+    return RedirectResponse(_bk_href(row or "", f"f:{typ}:{name}" if row else "", msg),
+                            status_code=303)
+
+
+def facet_state(b: dict) -> tuple:
+    """The ONE place a facet's colour is decided: its live summary → (state, reason),
+    state "ok" | "bad" | "off" | "warn". Transitional states first (warn): draining, a
+    power action running or the device starting, off, hung or held off by the power
+    control, an executor stuck, a quarantine for any alias. Then "off" = not enabled,
+    "bad" = enabled but not healthy, "ok" = enabled and healthy. Pure."""
+    pw = b.get("power") if isinstance(b.get("power"), dict) else {}
+    st = str(pw.get("state") or "") if pw else ""
+    if b.get("draining"):
+        return "warn", f"draining · {int(b.get('inflight') or 0)} in-flight"
+    if pw and (pw.get("running") or st in power.RUNNING or st == power.STARTING):
+        return "warn", "power: " + _POWER_BADGE.get(st, (st or "action running", ""))[0]
+    if pw and st in (power.OFF, power.HUNG):
+        return "warn", "power: " + _POWER_BADGE[st][0]
+    if pw and pw.get("held"):
+        return "warn", "held off by the power control"
+    if b.get("exec_stuck"):
+        return "warn", "executor stuck"
+    qs = [q for q in (b.get("quarantined") or []) if isinstance(q, dict)]
+    if qs:
+        return "warn", "quarantined for " + ", ".join(str(q.get("alias")) for q in qs)
+    if not b.get("enabled"):
+        return "off", "disabled — not in routing"
+    if not b.get("healthy"):
+        err = b.get("error") if isinstance(b.get("error"), dict) else {}
+        label = _DOWN_BADGE.get(err.get("kind") or "", ("down", ""))[0]
+        detail = str(err.get("detail") or "")
+        return "bad", label + (f" · {detail}" if detail else "")
+    return "ok", "healthy"
+
+
+def _facet_facts(b: dict) -> list:
+    """The facet's facts as plain text pieces — the table symbol's tooltip and the facet
+    tab's status line: url, models, what is loaded, flags, sampling, fail rates,
+    quarantine, filter counts, credits/billing, RunPod workers/probe, the last restart."""
+    out = [str(b.get("url") or "(no url)"), f"{b.get('models', 0)} models"]
+    if isinstance(b.get("loaded"), list):
+        out.append("loaded " + _loaded_text(b["loaded"], html=False))
+    out += [fl for fl in ("chat_only", "serverless_only", "local", "paid") if b.get(fl)]
+    if b.get("sampling_defaults"):
+        out.append("sampling " + _sampling_text(b["sampling_defaults"]))
+    # Two rates, never merged: "conn" says the backend keeps falling over, "exec" says
+    # it is up and burning every job handed to it.
+    if b.get("fail_rate") is not None:
+        fr = f"fail_rate conn {b['fail_rate']:.2f} ({b.get('gen_fails')}/{b.get('gen_attempts')})"
+        if b.get("exec_fail_rate") is not None:
+            fr += f" · exec {b['exec_fail_rate']:.2f} ({b.get('exec_fails')}/{b.get('gen_attempts')})"
+        out.append(fr)
+    for q in (b.get("quarantined") or []):
+        if isinstance(q, dict):
+            out.append(f"⚠ quarantined for {q.get('alias')} "
+                       f"({max(1, int(q.get('for_s') or 0) // 60)} min left, "
+                       f"{q.get('fails')} execution failures)")
+    mf = b.get("models_filtered")
+    if isinstance(mf, dict) and mf.get("kept") is not None:
+        out.append(f"filtered {mf.get('kept')}/{mf.get('total')}")
+    if b.get("models_added"):
+        out.append("+ listed manually: " + ", ".join(str(x) for x in b["models_added"]))
+    if b.get("credits") is not None:
+        cr = f"credits {b['credits']}"
+        if b.get("credits_at"):
+            cr += f" ({_age(b['credits_at'])} ago)"
+        out.append(cr)
+    if b.get("type") == "venice" or b.get("billing") is not None:
+        out.append(_billing_summary(_backend_billing(b)))
+    rpd = b.get("runpod") or {}
+    if rpd:
+        pr = rpd.get("probe") or {}
+        st = pr.get("state")
+        rpi = (f"workers {rpd.get('workers_running') or 0} running / "
+               f"{rpd.get('workers_idle') or 0} idle"
+               + (f", max {rpd['workers_max']}" if rpd.get("workers_max") is not None else "")
+               + f" · queue {rpd.get('in_queue') or 0}")
+        if st == "ok":
+            rpi += f" · probed {pr.get('worker_version') or '?'}"
+            if pr.get("at"):
+                rpi += f" ({_age(pr['at'])} ago)"
+        elif st == "running":
+            rpi += " · probing…"
+        elif st == "failed":
+            rpi += f" · probe failed: {str(pr.get('error') or '')[:160]}"
+        else:
+            rpi += " · not probed — node types and models unknown until Probe"
+        out.append(rpi)
+    if b.get("last_restart_result"):
+        out.append(f"restart: {b['last_restart_result']}")
+    return [str(x) for x in out if x]
+
+
+def _facet_symbol(b: Optional[dict], fac: dict) -> str:
+    """One facet in the table: a coloured dot + the short type label, its state and
+    facts in the tooltip. 'b' = the live summary (None: not live yet — grey)."""
+    if b is None:
+        st, why, facts = "off", "not live yet", []
+    else:
+        (st, why), facts = facet_state(b), _facet_facts(b)
+    tip = " · ".join([f"{fac.get('name')} ({fac.get('type', 'openai')}): {why}"] + facts)
+    return (f'<span class="ffacet" title="{_esc(tip)}" data-state="{st}">'
+            f'<span class="fdot {st}">●</span>'
+            f'{_esc(_facet_type_label(fac.get("type", "openai")))}</span>')
+
+
+def _backends_table(rows: list, bmap: dict, sel: str) -> str:
+    """The ONE backend table: name (+ label) | address | facets. No buttons, no forms —
+    selecting is a plain link on the name, stretched over the row by CSS (a.rowlink);
+    the facet cell carries the same link, above the stretch, so its tooltips stay
+    reachable. Rows keyed for the live morph."""
+    if not rows:
+        return "<p class='muted' data-k='backends-none'>No backends.</p>"
+    trs = ""
+    for r in sorted(rows, key=lambda x: str(x.get("name") or "").lower()):
+        name = str(r.get("name") or "")
+        href = _esc(_bk_href(name))
+        lab = f' <span class="muted">{_esc(r.get("label"))}</span>' if r.get("label") else ""
+        mg = (" " + _badge("managed", "muted", f"managed host {r.get('managed')}")
+              if r.get("managed") else "")
+        facets = sorted(r.get("facets") or [], key=lambda f: (str(f.get("type")), str(f.get("name"))))
+        dots = ("".join(_facet_symbol(bmap.get(_bid(f)), f) for f in facets)
+                or '<span class="muted">no facets</span>')
+        trs += (f'<tr class="brow{" sel" if name == sel else ""}" data-k="brow-{_esc(name)}">'
+                f'<td><a class="rowlink" href="{href}">{_esc(name)}</a>{lab}{mg}</td>'
+                f'<td>{_esc(r.get("address") or "")}</td>'
+                f'<td><a class="fdots" href="{href}" tabindex="-1">{dots}</a></td></tr>')
+    return (f'<table class="btable" data-sk="backends"><tr><th>name</th><th>address</th>'
+            f'<th>facets</th></tr>{trs}</table>')
+
+
+def _scope_ids(markup: str, pfx: str) -> str:
+    """Prefix the ids _field derives ('fld-<name>', their labels and hints): the detail
+    pane holds several forms posting the same field names, and a repeated id would point
+    every label at the first form's input."""
+    return re.sub(r'\b(id|for|aria-describedby)="fld-',
+                  lambda m: f'{m.group(1)}="{pfx}-fld-', markup)
+
+
+def _pid(s: str) -> str:
+    """A short id-safe token for a tab key / row name."""
+    return hashlib.sha1(str(s).encode()).hexdigest()[:10]
 
 
 # A ComfyUI backend on a managed host: bootstrap input directory, filled in where
@@ -2034,62 +2233,6 @@ def _managed_host_entries() -> Optional[dict]:
     except Exception as e:
         logger.warning(f"ui: managed hosts unreadable: {type(e).__name__}")
         return None
-
-
-def _managed_fieldset(src: dict, cur_type: str, managed: bool) -> str:
-    """The service fields of a backend on a managed host (spec "Konsole"): the port the
-    service listens on inside the VM and — for an OpenAI-compatible server — how to set
-    it up and start it. Rendered for EVERY backend (only `display` follows the host
-    select and, inside, the type select): a field that is not submitted reads as cleared."""
-    g = lambda k, d="": str(src.get(k) if src.get(k) not in (None, "") else d)
-    prof = services.profile_for({"type": cur_type})
-    rp_default = str(prof.default_port) if prof else ""
-    style = "" if managed else ' style="display:none"'
-    return (f'<fieldset class="tblock" data-mhost{style}><legend>Service on the managed host</legend>'
-            + _field("remote port", _inp("remote_port", g("remote_port", rp_default),
-                                         placeholder=rp_default or "8000", typ="number"),
-                     short=True,
-                     hint="The port the service listens on <b>inside the VM</b>, on "
-                          "<code>127.0.0.1</code> — unique per host (ComfyUI 8188, an "
-                          "OpenAI-compatible server 8000 by default). The gateway reaches it "
-                          "through its ssh tunnel; the <b>url</b> above is that tunnel's end "
-                          "and is derived on Save.")
-            + _btype_block("comfyui", cur_type,
-                           "<p class='hint'>ComfyUI is installed and started by the host's "
-                           "ComfyUI bootstrap (one ComfyUI per host). Blank ComfyUI dirs (ComfyUI "
-                           "tab) become <code>/home/ubuntu/ComfyUI/output|input</code>.</p>")
-            + _btype_block("openai", cur_type,
-                           _field("setup script", _textarea("svc_setup", g("svc_setup"), rows=5,
-                                                            placeholder="pip install -U vllm"),
-                                  wide=True,
-                                  hint="Optional shell script, run once per host snapshot (again "
-                                       "whenever it changes). <b>No tokens here</b> — it is stored "
-                                       "in plain text; the HF token belongs in <b>Server → API "
-                                       "Keys</b>. A command that reads stdin consumes the rest "
-                                       "of the script: use <code>-y</code> or "
-                                       "<code>&lt;/dev/null</code>.")
-                           + _field("start command", _textarea("svc_start", g("svc_start"), rows=3,
-                                                               placeholder="vllm serve <model> "
-                                                               "--host 127.0.0.1 --port 8000"),
-                                    wide=True,
-                                    hint="Required. Runs in a restart loop with its own "
-                                         "<code>HF_HOME</code>; it must listen on "
-                                         "<code>127.0.0.1:&lt;remote port&gt;</code>. <b>No tokens "
-                                         "here</b> — stored in plain text; the HF token belongs in "
-                                         "<b>Server → API Keys</b>.")
-                           + _field("health path", _inp("svc_health", g("svc_health"),
-                                                        placeholder=services.HEALTH_DEFAULT),
-                                    hint="Probed through the tunnel; 200, 401 or 403 = up. "
-                                         f"Blank = <code>{services.HEALTH_DEFAULT}</code>."))
-            + "</fieldset>")
-
-
-# The host select's handler: shows the service block and makes the url readonly while
-# a managed host is chosen (its url is derived on Save). ES5; no values interpolated.
-_MHOST_JS = ("var f=this.form,on=!!this.value;"
-             "Array.prototype.forEach.call(f.querySelectorAll('[data-mhost]'),"
-             "function(e){e.style.display=on?'':'none'});"
-             "if(f.url){f.url.readOnly=on}")
 
 
 def _power_section(src: dict, oid: str) -> str:
@@ -2169,419 +2312,9 @@ def _power_section(src: dict, oid: str) -> str:
     return out + "".join(rows) + "</details>"
 
 
-def _backend_form(b: Optional[dict], hosts: list, prefill: Optional[dict] = None,
-                  orig_id: Optional[str] = None, err: str = "", raw: Optional[dict] = None) -> str:
-    # A scan finding arrives as `prefill` (name/type/url; `local` ticked for an openai
-    # find — a LAN server is local by definition, the operator may untick). It reads
-    # like a stored backend for rendering, but the title stays "Add Backend" and no
-    # `orig` hidden field is emitted, so Save creates instead of renaming.
-    #
-    # The form is ONE form in four tabs (General / Models / Behavior / <type>), and
-    # every pane stays in the DOM at all times — only `display` is switched, by
-    # _TABS_JS. A pane that were rendered conditionally would drop its fields from the
-    # POST, and backend_save reads "absent" as "cleared": switching tabs would silently
-    # wipe the settings of every tab you did not visit.
-    src = b or ({"local": prefill.get("type", "openai") == "openai", **prefill} if prefill else {})
-    g = lambda k, d="": str(src.get(k) if src.get(k) is not None else d)
-    gb = lambda k: bool(src.get(k))
-    vnames = set(_volume_names())
-    if g("volume"):
-        vnames.add(g("volume"))         # a refused unknown selection stays visible
-    # orig_id/err/raw: a refused Save shown again — `b` then holds what was typed,
-    # `orig_id` the identity it was editing ("" = a new backend), `raw` the posted form.
-    oid = (_bid(b) if b else "") if orig_id is None else orig_id
-    title = "Edit Backend" if oid else "Add Backend"
-    orig = f'<input type="hidden" name="orig" value="{_esc(oid)}">' if oid else ""
-    # The host is EITHER a managed host (select) or free text (IP/hostname) — two
-    # fields, one `host` stored: backend_save takes the managed one when chosen.
-    mnames = sorted(_managed_host_entries() or {}, key=lambda n: str(n).lower())
-    cur_host = g("host")
-    managed = bool(cur_host) and cur_host in mnames
-    hlist = "".join(f'<option value="{_esc(h)}">' for h in hosts if h not in mnames)
-    # The cloud option block is rendered for EVERY cloud kind at once (one hint each,
-    # only the current type's visible) — the type select toggles them client-side, so
-    # switching type must not need a round trip.
-    cur_type = g("type", "openai")
-    cmod = adapters.cloud_module(cur_type) if cur_type in adapters.CLOUD_TYPES else None
-    num = lambda x: str(int(x)) if float(x) == int(x) else str(x)   # 5.0 → "5" (a placeholder)
-    mopts = "".join(f'<option value="{_esc(v)}"{" selected" if (v == cur_host if managed else not v) else ""}>'
-                    f"{_esc(lbl)}</option>"
-                    for v, lbl in [("", "(none / free text)")] + [(n, n) for n in mnames])
-    host_sel = f'<select name="host_managed" onchange="{_esc(_MHOST_JS)}">{mopts}</select>'
-    host_inp = (f'<input name="host" value="{_esc("" if managed else cur_host)}" list="hostlist" '
-                f'placeholder="auto: URL host/IP" autocomplete="off">'
-                f'<datalist id="hostlist">{hlist}</datalist>')
-    pane = lambda key: (f'<div class="bpane" data-btab="{key}"'
-                        + ("" if key == "general" else ' style="display:none"') + ">")
-    return (f'<form action="/ui/backends/save" method="post" data-guard>{orig}'
-            f'<div class="formbar"><h2>{title}</h2>'
-            f'{_btn("Save", submit=True)}{_btn("Cancel", "/ui/backends", "secondary")}</div>'
-            + _form_err(err)
-            + _btab_bar(cur_type)
-
-            # ── General ───────────────────────────────────────────────────────────
-            + pane("general")
-            + _field("name", _inp("name", g("name"), placeholder="evo-comfy"))
-            + _field("type", _type_select(g("type", "openai")))
-            + "<p class='hint' style='margin:-4px 0 10px'><b>openai</b> = every OpenAI-compatible server "
-              "(llama.cpp / llama-swap / vLLM / LocalAI / cloud) — including <b>TTS/voice</b> and whisper "
-              "models, which are discovered and routed like any other model. <b>comfyui</b> = workflow-based "
-              "media generation. <b>meshy</b> = Meshy.ai cloud mesh generation (image / multi-image → 3D), "
-              "billed per task in credits — always <b>paid</b>. <b>tripo</b> = Tripo3D cloud mesh "
-              "generation + Mixamo-spec rigging (image / multi-image → 3D), billed per task — always "
-              "<b>paid</b>. <b>arliai</b> = ArliAI SDNext image generation; its LLM API uses "
-              "<b>openai</b>. <b>nanogpt</b> = NanoGPT text, TTS, embeddings, images, video "
-              "and 3D with one API key (always <b>paid</b>). "
-              "<b>venice</b> = Venice text, embeddings, images, video and audio with one "
-              "API key (API account billing; web Pro inclusion does not imply free API usage). "
-              "<b>wiro</b> = wiro.ai chat plus images, video, speech and music from its task API; "
-              "API key <code>KEY</code> or <code>KEY:SECRET</code> for a signature project (always "
-              "<b>paid</b>). <b>lulabs</b> = LU Labs (LU Cloud) chat plus images, video, speech and "
-              "music from one credit wallet; key <code>lu_…</code> (always <b>paid</b>). "
-              "<b>anthropic</b> = api.anthropic.com for Claude Code, reachable through "
-              "<code>/v1/messages</code> only.</p>"
-            # A managed host's backend has a DERIVED url (its tunnel port) — readonly,
-            # never disabled: a disabled input is not submitted, and absent reads as cleared.
-            + _field("url", _inp("url", g("url"), placeholder="http://host:8080",
-                                 readonly=managed),
-                     hint=("derived on Save from the managed host's tunnel "
-                           "(<code>http://127.0.0.1:&lt;local port&gt;</code>) — to use a real URL, "
-                           "choose <b>(none / free text)</b> as host and type it here"
-                           if managed else ""))
-            + _field("managed host", host_sel)
-            + _field("host", host_inp)
-            + "<p class='hint' style='margin:-4px 0 10px'><b>managed host</b>: a VM the gateway starts "
-              "and stops (Hosts section below) — the backend then runs as a service on it, reached "
-              "through an ssh tunnel. <b>host</b> (with <b>(none / free text)</b>): the physical box "
-              "this backend runs on — backends on one host share its GPU/VRAM (basis for host "
-              "policies). Blank = derived from the URL host/IP, which groups correctly for most "
-              "setups.</p>"
-            + _managed_fieldset(src, cur_type, managed)
-            # A cloud backend (Meshy, Tripo) bills per task, so `paid` is not a choice
-            # there: shown checked + disabled (a disabled box is NOT submitted —
-            # backend_save forces it too).
-            + _field("cost tier", ('<label class="ckbox"><input type="checkbox" name="paid" value="1" '
-                                   'checked disabled> paid — always, this backend bills per request, task or second</label>')
-                     if cur_type in adapters.BILLING_TYPES else
-                     _checkbox("paid", gb("paid"), "paid — used only when no unpaid backend is free"))
-            + "<p class='hint' style='margin:-4px 0 10px'><b>paid</b>: this backend bills per request "
-              "(a cloud API). The scheduler sends a request to the fastest free <b>unpaid</b> backend "
-              "and reaches for a paid one only when no unpaid backend is free.</p>"
-            + _field("max_concurrent", _inp("max_concurrent", g("max_concurrent"), placeholder="optional, e.g. 1", typ="number"))
-            + _field("discovery interval s", _inp("discovery_interval_s", g("discovery_interval_s"),
-                                                  placeholder="blank = type default", typ="number"),
-                     hint="Seconds between two background discovery polls while the backend is "
-                          "healthy. Blank: LAN backends follow the server's health check interval, "
-                          f"cloud catalogs {int(adapters.CLOUD_CATALOG_INTERVAL_S)} s, Meshy/Tripo "
-                          f"credit balance {int(adapters.CLOUD_BALANCE_INTERVAL_S)} s. A DOWN backend "
-                          "is retried at least every health check interval.")
-            # Never rendered back (it is a cloud secret): blank keeps the stored key —
-            # or a config backend's, see backend_save — and "clear" removes it.
-            + _field("api key", _inp("api_key", "", typ="password",
-                                     placeholder=("•••• set — blank keeps it"
-                                                  if (src.get("api_key") or src.get("api_key_set"))
-                                                  else "optional — cloud backends"))
-                     + _checkbox("api_key_clear", False, "clear", "remove the stored key on Save"))
-            + "</div>"
-
-            # ── Models ────────────────────────────────────────────────────────────
-            # The whitelist/blacklist pair applies to EVERY backend type, so it sits
-            # outside any type-conditional block.
-            + pane("models")
-            + _field("model whitelist", _inp("models_allow", g("models_allow"),
-                     placeholder="gpt-*, claude-*"))
-            + _field("model blacklist", _inp("models_deny", g("models_deny"),
-                     placeholder="*-embed, *:free"))
-            + _field("extra models", _inp("models_extra", g("models_extra"),
-                     placeholder="Whisper-V3-Turbo-NPU2, Embedding-Gemma-300M-NPU2"))
-            + "<p class='hint'><b>model whitelist / blacklist</b>: comma-separated globs "
-              "(<code>*</code>, <code>?</code>; an exact id works the same) applied to what discovery "
-              "finds, for <b>every</b> backend type — on a ComfyUI backend they shorten the checkpoint "
-              "lists just as well. The whitelist runs first (blank = keep everything), then the "
-              "blacklist removes from what is left, so the blacklist wins. Blank = no filter. A filter "
-              "that matches nothing leaves the backend <b>healthy with no models at all</b> — the "
-              "backend list therefore shows how many models are left.</p>"
-            + "<p class='hint'><b>extra models</b>: comma-separated <b>exact</b> ids (no globs) that "
-              "this backend serves but does not list. Some servers publish their chat models only "
-              "while still answering <code>/v1/embeddings</code> or "
-              "<code>/v1/audio/transcriptions</code> — an unlisted model is unroutable by any name, "
-              "and the whitelist cannot bring it back, because it only ever subtracts. Added after "
-              "the filter, and only once discovery has succeeded. A typo here is silent: the id "
-              "routes, and the backend rejects it.</p>"
-            + f'<div id="llmopts" style="{"" if cur_type == "openai" or cur_type in adapters.DYNAMIC_CATALOG_TYPES else "display:none"}">'
-            + '<div class="grouphdr">LLM</div>'
-            + _field("decision models", _inp("decision_models", g("decision_models"),
-                     placeholder="typesafe/jev-1.14, laya"))
-            + "<p class='hint'><b>decision models</b>: comma-separated globs naming the models that "
-              "answer <code>POST /v1/systemone</code> (System One: a state and typed questions in, "
-              "a probability per option out) — and nothing else; every other model stays off that "
-              "endpoint. Served by OpenAI-type backends. A cloud backend's decision catalog is asked for "
-              "separately (OpenRouter <code>?output_modalities=decisions</code>) and called through "
-              "its Decisions API; a listing that names output modalities must name "
-              "<code>decisions</code>, so <code>*</code> never turns its chat models into decision "
-              "models. On llama-swap the calls go to <code>/upstream/&lt;model&gt;/v1/systemone</code>. "
-              "Blank = none.</p>"
-            + _field("discovery filters",
-                     _checkbox("chat_only", gb("chat_only"), "chat_only",
-                               "keep only models with type==chat (skip image/video/embedding)")
-                     + _checkbox("serverless_only", gb("serverless_only"), "serverless_only",
-                                 "keep only priced models (skip dedicated-only; OpenRouter :free)"))
-            + "<p class='hint'>Filters for cloud LLM catalogs (Together / OpenRouter); "
-              "backends whose models carry no type/pricing are unaffected.</p>"
-            + _field("list models under bare id",
-                     _checkbox("local", gb("local"), "local"))
-            + "<p class='hint'><b>local</b>: also list each of this backend's models under its plain "
-              "id (without the <code>backend/</code> prefix). Several local backends sharing a model id "
-              "then collapse into one entry the scheduler routes across (fastest free unpaid backend "
-              "first) with failover — an implicit "
-              "cross-backend alias.</p>"
-            + _field("context windows",
-                     _textarea("model_context", g("model_context"), rows=3,
-                               placeholder="glm-*=32768\nqwen3.8-flash-next-ple4=131072"))
-            + "<p class='hint'><b>context windows</b>: one <code>model-glob=tokens</code> per line, "
-              "published as <code>context_length</code> in <code>/v1/models</code> — the number a "
-              "client (Oh My Pi, Hermes, OpenCode) sizes its prompts by; without one it assumes "
-              "128k and a 33k prompt to a 32k model 400s. A rule beats what discovery learned "
-              "(OpenRouter/Together <code>context_length</code>, vLLM <code>max_model_len</code>, "
-              "llama-server <code>n_ctx</code> — read through llama-swap for <b>loaded</b> models "
-              "only, and remembered). Write a rule for a llama-swap model that is rarely loaded, or "
-              "when the server's value is not what clients should use.</p>"
-            + _field("prices per 1M tokens",
-                     _textarea("model_pricing", g("model_pricing"), rows=3,
-                               placeholder="gpt-5.5=1.25/10\nclaude-sonnet-*=3/15/0.30/3.75"))
-            + "<p class='hint'><b>prices per 1M tokens</b>: one "
-              "<code>model-glob=input/output[/cache read[/cache write]]</code> per line, USD per "
-              "million tokens. Shown in the Playground and the alias editor before a request is "
-              "sent, published as <code>pricing</code> in <code>/v1/models</code> (OpenRouter's "
-              "per-token schema) and used for the LLM Calls cost. A rule beats the price list "
-              "discovery reads (OpenRouter, Together, NanoGPT, Venice, wiro); write one for a vendor whose "
-              "listing names no prices (OpenAI, Anthropic). Without either, an <b>unpaid</b> backend "
-              "counts as free and a <b>paid</b> one as unknown — never as 0. A cache rate left out "
-              "bills as input.</p>"
-            + "</div>"
-            + _btype_block("anthropic", cur_type,
-                           '<div class="grouphdr">Anthropic</div>'
-                           + _field("models", _inp("models", ", ".join((b or {}).get("models") or [])
-                                                   if isinstance((b or {}).get("models"), list)
-                                                   else g("models"),
-                                                   placeholder="claude-sonnet-5, claude-opus-5"))
-                           + "<p class='hint' style='margin:-4px 0 10px'>Comma-separated exact model ids. "
-                             "Required for <b>client OAuth</b>: there is no provider discovery without a "
-                             "client token. Other auth modes try <code>GET /v1/models</code> first and "
-                             "use this list as fallback if discovery is denied. Point a chat alias at "
-                             "one of these ids, then run Claude Code with "
-                             "<code>ANTHROPIC_BASE_URL=&lt;gateway&gt;</code>.</p>")
-            + "</div>"
-
-            # ── Behavior ──────────────────────────────────────────────────────────
-            + pane("behavior")
-            + _btype_block("openai " + " ".join(sorted(adapters.DYNAMIC_CATALOG_TYPES)), cur_type,
-                           f'<details class="optblock"{" open" if (b or {}).get("sampling_defaults") else ""}>'
-                           + "<summary>Sampling defaults <span class='muted'>— used when the caller sends "
-                             "none</span></summary>"
-                           + _sampling_inputs((b or {}).get("sampling_defaults"), raw=raw)
-                           + "<p class='hint'><b>sampling defaults</b>: values filled into every chat "
-                             "request to this backend, for keys the caller did <b>not</b> send (an explicit "
-                             "client value — and an alias default — always wins). For backends whose server "
-                             "samples with bare defaults: vLLM without a truncation sampler "
-                             "(<code>top_p=1</code>, <code>min_p=0</code>) degenerates into token salad at "
-                             "temperature ≈ 1. Re-derived per backend, so a failover uses the new backend's "
-                             "values. Applies to chat/completions/responses only.</p>"
-                           + "</details>")
-            + _btype_block("comfyui", cur_type,
-                           _field("self retries", _inp("self_retries", g("self_retries"),
-                                  placeholder="0", typ="number"))
-                           + "<p class='hint' style='margin:-4px 0 10px'><b>self retries</b>: a "
-                             "connection-type fault mid-job retries the <b>same</b> backend this many "
-                             "times (after waiting for <code>/system_stats</code>) before failing over — "
-                             "for hosts with sporadic driver faults. Blank/0 = fail over immediately; "
-                             "content errors are never retried, and an <b>execution</b> fault never "
-                             "repeats on the same backend either (it reproduces).</p>")
-            + _btype_block("cloud", cur_type,
-                           "<p class='hint'>Cloud generation runs on the vendor's side. "
-                           "There is no local fault to self-retry. A request with an uncertain "
-                           "outcome is not submitted again. Timeouts live in the type tab.</p>")
-            + _btype_block("anthropic", cur_type,
-                           "<p class='hint'>An Anthropic backend is a <b>verbatim</b> passthrough: "
-                           "sampling defaults, the reasoning toggle and cache rewriting are deliberately "
-                           "not applied to it — the client's own request reaches the API unchanged.</p>")
-            # rendered for EVERY type: a field not rendered is read as cleared on Save
-            + _power_section(src, oid)
-            + "</div>"
-
-            # ── <type> ────────────────────────────────────────────────────────────
-            # One pane holding every type-specific block; the tab button carries the
-            # type's own name and hides for openai (which has no block of its own).
-            + pane("type")
-            # ComfyUI-only options — hidden for openai (none of these apply to an LLM backend)
-            + f'<div id="comfyopts" style="{"" if cur_type == "comfyui" else "display:none"}">'
-            + '<div class="grouphdr">ComfyUI</div>'
-            + _field("comfy input dir", _inp("comfy_input_dir", g("comfy_input_dir"),
-                     placeholder="e.g. /home/kai/ComfyUI/input"))
-            + "<p class='hint' style='margin:-4px 0 10px'>Absolute path to this ComfyUI's <b>input</b> "
-              "directory — required for normal uploaded file inputs that need an absolute path.</p>"
-            + _field("comfy watchdog",
-                     _checkbox("auto_restart", gb("auto_restart"), "auto_restart",
-                               "restart the ComfyUI service automatically when the executor is stuck"))
-            + _field("restart cooldown s", _inp("restart_cooldown_s", g("restart_cooldown_s"),
-                     placeholder="600", typ="number"))
-            + _field("stuck after s", _inp("stuck_after_s", g("stuck_after_s"),
-                     placeholder="90", typ="number"))
-            + _field("max wait s", _inp("max_wait", g("max_wait"),
-                     placeholder="600", typ="number"))
-            + _field("poll interval s", _inp("poll_interval", g("poll_interval"),
-                     placeholder="1", typ="number", step="0.1"))
-            + "<p class='hint' style='margin:-4px 0 10px'><b>max wait s</b> caps ONE generation: "
-              "how long the gateway polls <code>/history</code> for a submitted prompt before it "
-              "gives up (it then sends <code>/interrupt</code> to free the GPU). ComfyUI itself has "
-              "no such limit — this is the gateway's. Raise it for slow workflows (video, mesh); the "
-              "cap is spent per candidate backend, so with two candidates a client can wait twice "
-              "this long. <b>poll interval s</b> is the gap between those polls. Blank = 600 / 1.</p>"
-            + "<p class='hint' style='margin:-4px 0 10px'>Executor watchdog (comfyui only): the "
-              "backend goes <b>down</b> when prompts wait while nothing runs for <b>stuck after s</b> "
-              "seconds. <b>auto_restart</b> then reboots the service via the ComfyUI-Manager "
-              "extension (requires it installed + a systemd unit with <code>Restart=always</code>), "
-              "at most once per <b>restart cooldown s</b>. A mid-job connection fault is retried on "
-              "this same backend <b>self retries</b> times first — that field sits in the "
-              "<b>Behavior</b> tab.</p>"
-            + "</div>"
-            # Cloud-only options (Meshy, Tripo) — a cloud task API: no dirs, no watchdog,
-            # no self-retry. The fields are named cloud_* because #comfyopts already
-            # renders max_wait / poll_interval, and one form may carry each name only once.
-            # One hint per kind, all rendered, only the selected type's shown: the type
-            # select reveals the right one without a round trip.
-            + f'<div id="cloudopts" style="{"" if cmod else "display:none"}">'
-            + '<div class="grouphdr">Cloud task API</div>'
-            + _field("max wait s", _inp("cloud_max_wait", g("max_wait"), typ="number",
-                     placeholder=num(cmod.MAX_WAIT_DEFAULT) if cmod else "900"))
-            + _btype_block("meshy tripo " + " ".join(sorted(adapters.DYNAMIC_CATALOG_TYPES)), cur_type,
-                           _field("poll interval s", _inp("cloud_poll_interval", g("poll_interval"),
-                                  typ="number", step="0.5",
-                                  placeholder=num(cmod.POLL_INTERVAL_DEFAULT) if cmod else "5")))
-            + _btype_block("arliai", cur_type,
-                           _field("max image pixels", _inp("max_image_pixels", g("max_image_pixels"),
-                                  typ="number", placeholder="3000000"),
-                                  hint="Core: 3,000,000 pixels per image generation. "
-                                       "Blank uses that limit; larger requests are refused, not resized."))
-            + "".join(f"<p class='hint' data-cloud-hint=\"{k}\" style=\"margin:-4px 0 10px"
-                      f'{"" if k == cur_type else ";display:none"}">{m.BACKEND_HINT}</p>'
-                      for k, m in adapters.CLOUD_MODULES.items())
-            + "</div>"
-            # RunPod-only options. Named rp_* where #comfyopts already spends the plain
-            # name (max_wait / poll_interval) — one form may carry each name only once.
-            + _btype_block("runpod", cur_type,
-                           '<div class="grouphdr">RunPod Serverless</div>'
-                           + _field("volume", _select("volume", [("", "(none)")] +
-                                    [(n, n) for n in sorted(vnames)], g("volume")),
-                                    hint="Models sync to this volume before aliases can run. Blank = ungated.")
-                           + _field("max wait s", _inp("rp_max_wait", g("max_wait") if cur_type == "runpod" else "",
-                                    placeholder="600", typ="number"))
-                           + _field("poll interval s", _inp("rp_poll_interval",
-                                    g("poll_interval") if cur_type == "runpod" else "",
-                                    placeholder="2", typ="number", step="0.5"))
-                           + _field("queue max s", _inp("queue_max_s", g("queue_max_s"),
-                                    placeholder="300", typ="number"))
-                           + _field("cost per hour $", _inp("cost_per_hour", g("cost_per_hour"),
-                                    placeholder="e.g. 1.75", typ="number", step="0.01"))
-                           + "<p class='hint' style='margin:-4px 0 10px'><b>url</b> (General tab) is "
-                             "<code>https://api.runpod.ai/v2/&lt;endpoint id&gt;</code>, <b>api key</b> "
-                             "your RunPod API key. <b>max wait s</b> is the job's execution timeout at "
-                             "RunPod too; a job still <b>queued</b> after <b>queue max s</b> (no worker — "
-                             "e.g. no CUDA-13 host free) is cancelled, which is free, and fails over. "
-                             "<b>cost per hour</b> (from RunPod's pricing page for the endpoint's GPU) "
-                             "makes the job view show an estimate — a LOWER bound: boot, model load "
-                             "and idle time are billed too. Use <b>Probe</b> in the backend list after "
-                             "every new worker release: it reads the worker's nodes and models.</p>")
-            # Anthropic-only options — the licence warning sits AT the credential field,
-            # not in a footnote, because that is where the decision is made.
-            + f'<div id="anthopts" style="{"" if cur_type == "anthropic" else "display:none"}">'
-            + '<div class="grouphdr">Anthropic</div>'
-            + "<p class='bad' style='margin:0 0 10px'><b>Licence boundary.</b> A Claude "
-              "<b>subscription</b> token (<code>claude setup-token</code>) is licensed for your own use of "
-              "Claude Code — <b>not</b> for re-serving Claude as an API to other clients or people. This "
-              "backend is therefore reachable through <code>/v1/messages</code> only: it never appears in "
-              "<code>/v1/chat/completions</code>, <code>/v1/responses</code> or the Playground. Keep it that "
-              "way, and don't hand its gateway key to third parties. With a paid <b>API key</b> "
-              "(console.anthropic.com) the same restriction applies here — the gateway does not translate "
-              "Claude into the OpenAI endpoints.</p>"
-            + _field("auth mode", _select("auth_mode", [
-                ("subscription", "subscription — claude setup-token (OAuth)"),
-                ("api_key", "api key — console.anthropic.com"),
-                ("passthrough", "client OAuth — Claude Code login")],
-                g("auth_mode", "subscription")))
-            + "<p class='hint' style='margin:-4px 0 10px'>Determines how the credential in <b>api key</b> "
-              "(General tab) is sent: <b>subscription</b> → <code>Authorization: Bearer</code> plus the "
-              "OAuth beta header; <b>api key</b> → <code>x-api-key</code>. "
-              "<b>client OAuth</b> needs no backend api key: Claude Code retains and refreshes its "
-              "subscription login, and the gateway forwards the client's OAuth token only to this "
-              "Anthropic backend. Send the separate gateway credential with "
-              "<code>ANTHROPIC_CUSTOM_HEADERS='x-ai-hub-key: Bearer &lt;AI-Hub key&gt;'</code>. "
-              "Configure model ids in the <b>Models</b> tab: client OAuth has no provider discovery "
-              "without a client token.</p>"
-            + "</div>"
-            + "</div></form>")
-
-
 def _sampling_text(d) -> str:
     """Stored sampling defaults → the editor's textarea value (JSON, blank if unset)."""
     return json.dumps(d, ensure_ascii=False) if isinstance(d, dict) and d else ""
-
-
-def _type_select(current: str) -> str:
-    """Backend type select that shows/hides the type-specific option blocks on change
-    (LLM / ComfyUI / cloud / Anthropic — the form renders all, only one is ever visible).
-    A billing type forces `paid`; the disabled checkbox is not submitted, so Save
-    applies the same rule. Provider URLs autofill only when blank or still equal to
-    another provider's recommended base; operator-supplied proxies stay untouched.
-
-    Two mechanisms, because a type-specific block may sit in a shared tab: the four
-    historic blocks keep their ids (#llmopts / #comfyopts / #cloudopts / #anthopts), and
-    everything else declares `data-btype="<types>"` (space-separated; the token `cloud`
-    matches every cloud kind) — a block, not a pane, so `display` is all that changes and
-    every field stays submitted. The handler also renames the <type> tab button and hides
-    it for openai; _TABS_JS then re-applies the active tab (and falls back to General when
-    the tab that was open just disappeared).
-
-    Every cloud kind comes from adapters.CLOUD_MODULES, so a new one appears here without
-    touching this handler. ES5 only (var/function, no arrows): an inline attribute is
-    never transpiled, and test_admin_live pins the console's JS to ES5."""
-    types = ("comfyui", "runpod", *adapters.CLOUD_MODULES, "openai", "anthropic")
-    opts = "".join(f'<option value="{t}"{" selected" if t == current else ""}>{t}</option>'
-                   for t in types)
-    # This JS sits inside a double-quoted HTML attribute: attribute-escape the JSON, the
-    # browser decodes `&quot;` back before the handler is parsed.
-    urls = _esc(_js_json(_provider_urls()))
-    cloud = _esc(_js_json(sorted(adapters.CLOUD_TYPES)))
-    bill = _esc(_js_json(sorted(adapters.BILLING_TYPES)))
-    text_types = _esc(_js_json(["openai"] + sorted(adapters.DYNAMIC_CATALOG_TYPES)))
-    return ('<select name="type" onchange="var t=this.value,providerUrls=' + urls
-            + ",cloud=" + cloud + ",bill=" + bill + ",textTypes=" + text_types + ","
-            "l=document.getElementById('llmopts'),c=document.getElementById('comfyopts'),"
-            "m=document.getElementById('cloudopts'),a=document.getElementById('anthopts'),"
-            "u=document.querySelector('input[name=url]'),p=document.querySelector('input[name=paid]');"
-            "if(l)l.style.display=textTypes.indexOf(t)>=0?'':'none';"
-            "if(c)c.style.display=t==='comfyui'?'':'none';"
-            "if(m)m.style.display=cloud.indexOf(t)>=0?'':'none';"
-            "if(a)a.style.display=t==='anthropic'?'':'none';"
-            "Array.prototype.forEach.call(document.querySelectorAll('[data-cloud-hint]'),"
-            "function(h){h.style.display=h.getAttribute('data-cloud-hint')===t?'':'none'});"
-            "Array.prototype.forEach.call(document.querySelectorAll('[data-btype]'),"
-            "function(h){var v=' '+(h.getAttribute('data-btype')||'')+' ';"
-            "h.style.display=(v.indexOf(' '+t+' ')>=0||(cloud.indexOf(t)>=0&&v.indexOf(' cloud ')>=0))"
-            "?'':'none'});"
-            "var bt=document.getElementById('btab-type'),labels="
-            + _esc(_js_json({t: _type_tab_label(t) for t in types}))
-            + ";if(bt){var lb=labels[t]||'';"
-            "bt.textContent=lb;bt.style.display=lb?'':'none';"
-            "if(window.gwBackendTab)window.gwBackendTab();}"
-            "if(providerUrls[t]&&u){var ow=!u.value;"
-            "for(var k in providerUrls){if(k!==t&&u.value===providerUrls[k])ow=true}"
-            "if(ow)u.value=providerUrls[t]}"
-            "if(bill.indexOf(t)>=0){"
-            "if(p){if(p.dataset.was===undefined)p.dataset.was=p.checked?'1':'';"
-            "p.checked=true;p.disabled=true}}"
-            "else if(p){p.disabled=false;if(p.dataset.was!==undefined){"
-            "p.checked=p.dataset.was==='1';delete p.dataset.was}}\">" + opts + "</select>")
 
 
 def _filter_badge(mf) -> str:
@@ -2667,281 +2400,6 @@ async def backends_page(request: Request):
     return await _backends_view(request.query_params)
 
 
-# The host card's "+ … on this host" links: (type → name suffix). One ComfyUI per host
-# and the OpenAI-compatible command service are the two types a managed host can run.
-_HOST_PREFILL_TYPES = {"comfyui": "comfy", "openai": "llm"}
-
-
-def _host_prefill(qp, binfo: list) -> Optional[dict]:
-    """`?new=1&type=comfyui|openai&host=<managed host>` (the card's links) → the new
-    backend form's prefill: that host selected (its service block shown on load), the
-    type, and the first free `<host>-comfy` / `<host>-llm` (`-2`, `-3` …; free = no
-    backend of ANY type carries it). An unknown host or another type → None (the plain
-    new form) — a select pre-set to a host that does not exist would submit nothing."""
-    host, typ = str(qp.get("host") or ""), str(qp.get("type") or "")
-    if not host or typ not in _HOST_PREFILL_TYPES:
-        return None
-    if host not in (_managed_host_entries() or {}):
-        return None
-    taken = {str(b.get("name") or "") for b in binfo if isinstance(b, dict)}
-    try:
-        taken |= {str(b.get("name") or "") for b in (store.list_backends()
-                                                     if store.is_active() else [])}
-    except Exception as e:                              # noqa: BLE001 — a prefill, not the form
-        logger.warning(f"ui: backend names unreadable: {type(e).__name__}")
-    base = f"{host}-{_HOST_PREFILL_TYPES[typ]}"
-    name, n = base, 1
-    while name in taken:
-        n += 1
-        name = f"{base}-{n}"
-    # `local` stays off: a rented VM is no LAN server (the scan's prefill ticks it)
-    return {"name": name, "type": typ, "url": "", "host": host, "local": False}
-
-
-async def _backends_view(qp, detail: Optional[str] = None, status: int = 200,
-                         notice: Optional[str] = None) -> HTMLResponse:
-    """The Backends tab; `detail` replaces the right column (a refused Save, re-rendered
-    — then never live: the page's URL is the POST action, which a GET poll cannot fetch).
-    `notice` = why a POST action was refused (a managed-host delete), shown on top. (The
-    LAN model source and the catalog — and their refusals — are Server → Models.)"""
-    edit_id = qp.get("edit", "")
-    # Captured NOW: every branch below assigns `detail`, so testing it at the end made
-    # the tab never live — drain, scan and a running managed host all froze.
-    # Live only on the plain list: an open editor (edit/new/host form) or a refused Save
-    # stays static — the morph's attribute sync would reset every visibility the type
-    # select's handler set (switch to comfyui, and 3 s later its panes vanish).
-    static = (detail is not None or bool(edit_id)
-              or notice is not None or bool(qp.get("new")) or bool(qp.get("host"))
-              or bool(qp.get("mhost")) or bool(qp.get("mhost_new")))
-    binfo = _gateway_info().get("backends", [])
-    # editable from either source: store (full dict incl. api_key) or the live summary (config)
-    editing = None
-    if edit_id:
-        en, et = _parse_bid(edit_id)
-        editing = store.get_backend(en, et)
-        if editing is None:
-            editing = next((b for b in binfo if _bid(b) == edit_id), None)
-            if editing is not None and et == "anthropic":
-                # The summary's `models` is a count, not the configured input list.
-                editing = {**editing, "models": editing.get("configured_models") or []}
-    def render(b):
-        bid = _bid(b)
-        draining, inflight = b.get("draining"), b.get("inflight", 0)
-        if draining:
-            badge = _badge(f"⏳ draining · {inflight} in-flight", "warn")
-        elif not b["enabled"]:
-            badge = _badge("⊘ offline", "warn", "taken offline — use ▶ bring-online to re-enable")
-        elif b["healthy"]:
-            badge = _badge("healthy", "ok")
-        else:
-            badge = _down_badge(b.get("error"))
-        if b.get("exec_stuck"):
-            badge = _badge("⚠ executor stuck", "bad",
-                           "ComfyUI answers HTTP but its executor is not draining the queue "
-                           "— restart the service (⟳) or check the box/GPU")
-        # A model filter is invisible in every other signal: discovery succeeds, the
-        # backend stays healthy, and a filter that matches nothing leaves it routing
-        # NOTHING. The key exists only where a filter is configured (main puts it there).
-        badge += _filter_badge(b.get("models_filtered"))
-        badge += _extras_badge(b.get("models_added"))
-        acts_list = [("✎", f"/ui/backends?edit={quote(bid)}", "secondary", "Edit")]
-        # While the power control owns the backend (an action runs, its device is off or
-        # hung, or the power flow switched it off and it is still disabled — `held`) the
-        # plain drain/enable buttons step aside: enabling a backend whose device is being
-        # detached, or is detached, skips `on --start-ct` (main refuses it too).
-        pw = b.get("power") if isinstance(b.get("power"), dict) else {}
-        pw_lock = bool(pw) and bool(pw.get("running") or pw.get("state") in power.RUNNING
-                                    or pw.get("state") in (power.OFF, power.HUNG)
-                                    or pw.get("held"))
-        if pw_lock and not draining:
-            pass
-        elif draining:
-            acts_list.append(("↺", f"/ui/backends/undrain?id={quote(bid)}", "secondary",
-                              "Cancel drain — put back in rotation"))
-        elif b["enabled"]:
-            acts_list.append(("⊘", f"/ui/backends/drain?id={quote(bid)}", "secondary",
-                              "Take offline when idle (drain: stop new requests, finish in-flight)",
-                              f"Take {b['name']} offline once idle? New requests stop now; "
-                              "in-flight requests finish first."))
-        else:
-            acts_list.append(("▶", f"/ui/backends/enable?id={quote(bid)}", "secondary",
-                              "Bring online (enable)"))
-        if b.get("type") == "comfyui" and b["enabled"]:
-            acts_list.append(("⟳", f"/ui/backends/restart?id={quote(bid)}", "secondary",
-                              "Restart the ComfyUI service (ComfyUI-Manager reboot)",
-                              f"Restart ComfyUI on {b['name']}? Pending prompts there are lost."))
-        if b.get("type") == "runpod" and b["enabled"]:
-            acts_list.append(("⚡", f"/ui/backends/runpod-probe?id={quote(bid)}", "secondary",
-                              "Probe: run one info job on the endpoint (nodes, models, worker "
-                              "version — the real-GPU smoke test of a new image)",
-                              f"Probe {b['name']}? This starts a RunPod worker — a few cents."))
-        if b.get("source", "config") == "ui":
-            acts_list.append(("✕", f"/ui/backends/delete?id={quote(bid)}", "danger",
-                              "Delete", f"Remove backend {b['name']} ({b['type']})?"))
-        acts = _icon_acts(*acts_list)
-        src = "" if b.get("source") == "ui" else " · config"
-        flags = "".join(f" · {fl}" for fl in ("chat_only", "serverless_only", "local", "paid") if b.get(fl))
-        host = f" · host {b['host']}" if b.get("host") else ""
-        rst = f" · restart: {b['last_restart_result']}" if b.get("last_restart_result") else ""
-        # Two rates, never merged: "conn" says the backend keeps falling over, "exec"
-        # says it is up and burning every job handed to it. A single number hid the
-        # second completely — an execution failure used to count as a clean attempt.
-        fr = ""
-        if b.get("fail_rate") is not None:
-            fr = f" · fail_rate conn {b['fail_rate']:.2f} ({b['gen_fails']}/{b['gen_attempts']})"
-            if b.get("exec_fail_rate") is not None:
-                fr += f" · exec {b['exec_fail_rate']:.2f} ({b['exec_fails']}/{b['gen_attempts']})"
-        # Quarantine DOES change routing, so it must be impossible to miss: a backend
-        # sitting idle while jobs run elsewhere has to say why, right here.
-        qn = ""
-        for q in (b.get("quarantined") or []):
-            qn += (f" · <b>⚠ quarantined for {_esc(q['alias'])}</b> "
-                   f"({max(1, q['for_s'] // 60)} min left, {q['fails']} execution failures)")
-        smp = (f" · sampling {_sampling_text(b['sampling_defaults'])}"
-               if b.get("sampling_defaults") else "")
-        # Cloud credit balance WITH its age: the number is a snapshot from the last
-        # successful discovery, and a stale one is worth spotting before a job fails.
-        cr = ""
-        if b.get("credits") is not None:
-            cr = f" · credits {b['credits']}"
-            if b.get("credits_at"):
-                cr += f" ({_age(b['credits_at'])} ago)"
-        if b.get("type") == "venice" or b.get("billing") is not None:
-            cr += " · " + _billing_summary(_backend_billing(b))
-        # llama-swap: what is loaded right now — the model a `<backend>/current` call gets
-        ld = (f" · loaded {_loaded_text(b['loaded'], html=False)}"
-              if isinstance(b.get("loaded"), list) else "")
-        # `sub` is TEXT: _item escapes it, so nothing here is escaped or marked up.
-        rpi = ""
-        rpd = b.get("runpod") or {}
-        if rpd:
-            pr = rpd.get("probe") or {}
-            st = pr.get("state")
-            rpi = (f" · workers {rpd.get('workers_running') or 0} running / "
-                   f"{rpd.get('workers_idle') or 0} idle"
-                   + (f", max {rpd['workers_max']}" if rpd.get("workers_max") is not None else "")
-                   + f" · queue {rpd.get('in_queue') or 0}")
-            if st == "ok":
-                rpi += f" · probed {pr.get('worker_version') or '?'}"
-                if pr.get("at"):
-                    rpi += f" ({_age(pr['at'])} ago)"
-            elif st == "running":
-                rpi += " · probing…"
-            elif st == "failed":
-                rpi += f" · probe failed: {str(pr.get('error') or '')[:160]}"
-            else:
-                rpi += " · not probed — node types and models unknown until ⚡ Probe"
-        sub = f"{b['url']}{host} · {b['models']} models{ld}{flags}{smp}{fr}{qn}{cr}{rpi}{rst}{src}"
-        return _item(f"{_esc(b['name'])}{_type_badge(b['type'])}{badge}", sub, acts,
-                     sel=(bid == edit_id), extra=_power_line(b))
-
-    # group by kind: LLM (openai-compatible) vs Media (every generation type — ComfyUI,
-    # Meshy, Tripo, …), alphabetical within each
-    binfo = sorted(binfo, key=lambda b: b["name"].lower())
-    llm = [b for b in binfo if b.get("type", "openai") not in adapters.GEN_TYPES]
-    img = [b for b in binfo if b.get("type") in adapters.GEN_TYPES]
-    items = ""
-    for label, group in (("LLM", llm), ("Media", img)):
-        if group:
-            items += f'<div class="grouphdr">{label}</div>' + "".join(render(b) for b in group)
-    items = items or "<p class='muted'>No backends.</p>"
-    scan_st = _scan_status()
-    tviews = _host_views()
-    vviews = [(n, dict(v)) for n in _volume_names() if (v := _volume_view(n)) is not None]
-    if any(isinstance(v.get("plan"), dict) for _n, v in tviews + vviews):
-        # the card's source badges: main's source kinds (memoised there; the first
-        # build is a pass over the share listing — a worker thread, never the loop)
-        try:
-            kinds = await asyncio.to_thread(_model_source_kinds)
-        except Exception as e:                          # noqa: BLE001 — badges, not the tab
-            logger.warning(f"ui: model source kinds unavailable: {type(e).__name__}: {e}")
-            kinds = {}
-        for _n, v in tviews + vviews:
-            v["_src_kinds"] = kinds if isinstance(kinds, dict) else {}
-    # what a console action answered (the host buttons redirect here with it) — a
-    # refusal raised before the op's first await only ever shows up here
-    msg = (qp.get("msg", "") or "")[:600]
-    msg_html = (f'<p class="hint" role="status" data-k="backends-msg"><b>{_esc(msg)}</b></p>'
-                if msg else "")
-    if notice:
-        msg_html += f'<p class="bad" role="alert" data-k="backends-notice">{_esc(notice[:600])}</p>'
-    list_html = (f'<div class="bar"><h2>Backends</h2>{_btn("+ New", "/ui/backends?new=1")}'
-                 f'<form action="/ui/backends/scan" method="post" style="display:inline">'
-                 f'{_btn("Scan network", kind="secondary", submit=True)}</form></div>'
-                 + msg_html
-                 + f"<p class='hint'>Edit a backend to manage it here (editing a config one creates an "
-                 f"editable copy that overrides it).</p>"
-                 + (_BILLING_LEGEND if any(_backend_billing(b) is not None for b in binfo) else "")
-                 + items
-                 + _managed_hosts_section(tviews)
-                 + _runpod_volumes_section(vviews)
-                 + _hosts_panel(binfo, "" if qp.get("new") else qp.get("host", ""), tviews)
-                 + _scan_panel(scan_st))
-    # suggestions for a backend's `host` FIELD: the legacy host strings (host_key), the
-    # values that put a NEW backend into an existing row by the legacy rule — not the
-    # row names the Hosts panel shows
-    hosts = sorted({b.get("host_key") or b["host"] for b in binfo if b.get("host")})
-    edit_host = qp.get("host", "")
-    if detail is not None:
-        pass
-    elif editing or qp.get("new"):
-        prefill = ({"name": qp.get("name", ""), "type": qp.get("type", "openai"), "url": qp.get("url", "")}
-                   if (not editing and qp.get("url")) else None)
-        if not editing and prefill is None:
-            prefill = _host_prefill(qp, binfo)
-        detail = _backend_form(editing, hosts, prefill=prefill)
-    elif qp.get("vol_new"):
-        detail = _volume_form({"new": True})
-    elif qp.get("vol_edit"):
-        vn = qp.get("vol_edit", "")
-        vv = _volume_view(vn)
-        # the form edits the START size (the view's size_gb is RunPod's, 0 before the create)
-        detail = (_volume_form(dict(vv, name=vn, new=False, current_gb=vv.get("size_gb"),
-                                    size_gb=vv.get("start_size_gb", vv.get("size_gb"))))
-                  if vv is not None else _form_err("unknown RunPod volume"))
-    elif qp.get("mhost_new"):
-        detail = _managed_host_form(new=True, provider=qp.get("provider", ""))
-    elif qp.get("mhost"):
-        detail = _managed_host_form(qp.get("mhost", ""), new=False)
-    elif edit_host:
-        detail = _host_form(edit_host, shared=_host_is_shared([b for b in binfo if b.get("host") == edit_host]))
-    else:
-        detail = ("<h2>Details</h2><p class='hint'>Select a backend's <b>Edit</b>, "
-                  "or <b>+ New</b> to add one.</p>")
-    body = (f'<div class="cols"><div class="col">{list_html}</div>'
-            f'<div class="col">{detail}</div></div>')
-    draining_now = any(b.get("draining") for b in binfo)      # watch the count drain → offline
-    # a managed host that is not off (or an op in flight — a start is still `off` until
-    # its create) changes phase on its own: the card must follow it
-    host_busy = any(v.get("phase") != "off" or v.get("op") for _n, v in tviews)
-    probing = any(((b.get("runpod") or {}).get("probe") or {}).get("state") == "running"
-                  for b in binfo)
-    # live while a volume is being created or synced (incl. `off`: the first create runs
-    # in that phase); a ready volume's card has nothing that moves on its own
-    vol_busy = any(v.get("phase") in ("syncing", "off") or v.get("transfers") or v.get("fetch_job")
-                   for _n, v in vviews)
-    # a power action runs (or a backend is `starting`): its state changes on its own
-    power_busy = any(isinstance(b.get("power"), dict)
-                     and (b["power"].get("running")
-                          or b["power"].get("state") in power.RUNNING
-                          or b["power"].get("state") == power.STARTING)
-                     for b in binfo)
-    live = 4 if draining_now else (2 if scan_st.get("running") else
-                                   (3 if (host_busy or probing or vol_busy or power_busy)
-                                    else None))
-    return HTMLResponse(_page("Backends", body, "backends", refresh=None if static else live),
-                        status_code=status)
-
-
-def _scan_add_link(f: dict) -> str:
-    """The Add link of one finding: the existing new-backend form, pre-filled. Name
-    suggestion = short hostname, else host-port (unique per type is what Save checks)."""
-    host = (f.get("hostname") or "").split(".")[0]
-    name = host or f"{str(f['host']).replace('.', '-')}-{f['port']}"
-    q = urlencode({"new": "1", "url": f["url"], "type": f["type"], "name": name})
-    return f'<a class="btn" href="/ui/backends?{_esc(q)}">Add</a>'
-
-
 def _scan_panel(st: dict) -> str:
     """Scan network: progress while it runs, one row per finding when done. Keyed
     `data-sk="scan"` so the live morph treats it as one logical table."""
@@ -2992,78 +2450,6 @@ async def backend_scan(request: Request):
     return RedirectResponse("/ui/backends", status_code=303)
 
 
-def _hosts_panel(binfo: list, sel_host: str, managed: Optional[list] = None) -> str:
-    """Physical-box grouping under the backend list: one row per host that has a
-    ComfyUI backend, and one per MANAGED host (`managed` = [(name, view)]) whatever it
-    carries — also a vLLM-only one, or one with nothing attached yet —, with its member
-    backends. A host is a backends v2 ROW (the summary's `host`, store.get_hosts/
-    set_host keyed by row name): a backend stays in the row it was created in, a NEW one
-    joins the row its `host` field / URL IP matches. This panel edits the per-host
-    extras — a label and the GPU policy flags (docs/host-coordination-plan.md).
-
-    Listed: every box with a ComfyUI backend. The LLM-vs-media policies only concern
-    a SHARED box (an LLM and a ComfyUI backend on one GPU), but the free-before-job
-    policy applies to a dedicated one too — its VRAM is contended by the next alias
-    and by nodes that run outside ComfyUI's own process. A host that still carries
-    stored meta stays listed regardless, so an old setting never becomes uneditable."""
-    by_host: dict = {}
-    for b in binfo:
-        if b.get("host"):
-            by_host.setdefault(b["host"], []).append(b)
-    meta = store.get_hosts() if store.is_active() else {}
-
-    def has_comfy(members: list) -> bool:
-        return any(b.get("type") == "comfyui" for b in members)
-    mviews = {n: v for n, v in (managed or []) if isinstance(v, dict)}
-    listed = {h for h, members in by_host.items() if has_comfy(members) or meta.get(h)}
-    listed |= set(mviews)
-    if not listed:
-        return ""
-    rows = ""
-    for h in sorted(listed):
-        hm = meta.get(h) or {}
-        label = hm.get("label", "")
-        mem = by_host.get(h, [])
-        members = (" · ".join(f"{b['name']} ({b['type']})" for b in mem)
-                   or "no backend attached")
-        shared = _host_is_shared(mem)
-        tag = _badge("shared", "warn", "an LLM and a ComfyUI backend share this box (and its GPU/VRAM)") if shared else ""
-        mv = mviews.get(h)
-        if mv is not None:
-            ph = str(mv.get("phase") or "off")
-            tag = (_badge(f"managed · {_provider_name(mv.get('provider'))}", "muted",
-                          "a managed host — its card is above")
-                   + " " + _badge(ph, _HOST_PHASE_KIND.get(ph, "warn")) + (" " + tag if tag else ""))
-        # badges mark EXPLICIT non-default values only — the defaults come from the
-        # same table the request path reads (scheduler.HOST_FLAGS)
-        def non_default(key: str) -> bool:
-            return key in hm and bool(hm[key]) != scheduler.host_flag_default(key, shared)
-        if non_default("avoid_llm_during_media"):
-            tag += " " + _badge("llm-avoid off", "warn",
-                                "chat routing does NOT step aside while this host generates media")
-        if non_default("comfy_free_before_job"):
-            tag += " " + _badge("free-before off", "warn",
-                                "VRAM is NOT freed when this box's next media job loads a "
-                                "different model set — non-default setting")
-        if non_default("comfy_free_after_job"):
-            tag += " " + _badge(f"free-after {'on' if hm['comfy_free_after_job'] else 'off'}", "warn",
-                                "ComfyUI /free after each media job — non-default setting")
-        if non_default("llm_unload_before_media"):
-            tag += " " + _badge("unload-llm", "warn",
-                                "this host's LLMs are unloaded before each media job")
-        specs = [("✎", f"/ui/backends?host={quote(h)}", "secondary", "Edit host")]
-        if mv is not None:
-            specs.append(("⚙", f"/ui/backends?mhost={_q(h)}", "secondary",
-                          "Managed host settings (provider options, API token)"))
-        acts = _icon_acts(*specs)
-        title = f"{_esc(h)}{(' — ' + _esc(label)) if label else ''} {tag}"
-        rows += _item(title, members, acts, sel=(h == sel_host))
-    return ('<div class="grouphdr" style="margin-top:18px">Hosts · GPU policy</div>'
-            "<p class='hint' style='margin:2px 0 6px'>Every box with a ComfyUI backend, and every "
-            "managed host: who may use its VRAM and when it is freed. The LLM policies matter "
-            f"only where an LLM shares the same GPU (badge <b>shared</b>).</p>{rows}")
-
-
 def _host_is_shared(members: list) -> bool:
     """A box where an LLM and a ComfyUI backend contend for one GPU. Derived from the
     LIVE backend list wherever it is needed (form, panel, save) — never round-tripped
@@ -3072,90 +2458,833 @@ def _host_is_shared(members: list) -> bool:
     types = {b.get("type", "openai") for b in members}
     return "comfyui" in types and len(types) > 1
 
+def _scan_add_link(f: dict) -> str:
+    """The Add link of one finding: the new-backend form, pre-filled — name (short
+    hostname, else host-port), address (the finding's host), type, and its URL (stored on
+    the facet only when it is not the one the address derives). An OpenAI-compatible
+    find is a LAN server: 'local' is ticked."""
+    host = (f.get("hostname") or "").split(".")[0]
+    name = host or f"{str(f['host']).replace('.', '-')}-{f['port']}"
+    q = {"new": "1", "name": name, "address": str(f.get("host") or ""), "type": f["type"],
+         "url": f["url"]}
+    if f["type"] == "openai":
+        q["local"] = "1"
+    return f'<a class="btn" href="/ui/backends?{_esc(urlencode(q))}">Add</a>'
 
-def _host_form(host: str, shared: bool) -> str:
-    meta = (store.get_hosts() if store.is_active() else {}).get(host) or {}
-    avoid = scheduler.host_flag(meta, "avoid_llm_during_media", shared)
-    pre = scheduler.host_flag(meta, "comfy_free_before_job", shared)
-    free = scheduler.host_flag(meta, "comfy_free_after_job", shared)
-    unload = scheduler.host_flag(meta, "llm_unload_before_media", shared)
-    return (f'<form action="/ui/backends/host-save" method="post" data-guard>'
-            f'<input type="hidden" name="host" value="{_esc(host)}">'
-            f'<div class="formbar"><h2>Host {_esc(host)}</h2>'
-            f'{_btn("Save", submit=True)}{_btn("Cancel", "/ui/backends", "secondary")}</div>'
-            + _field("label", _inp("label", meta.get("label", ""), placeholder="e.g. K12 box"))
-            + "<p class='hint'>Display label for this physical box. A backend stays on the host "
-              "it was created on; a new backend joins the host its <b>host</b> field (blank = "
-              "URL host/IP) matches.</p>"
-            + _field("routing", _checkbox("avoid_llm", avoid, "avoid LLM routing during media jobs",
-                                          "while this host's ComfyUI is generating, its LLM backends are "
-                                          "tried LAST (never skipped) — a llama-swap model load would abort "
-                                          "on the VRAM the generation holds"))
-            # The three VRAM policies stack VERTICALLY: `.control` is a flex ROW, so a
-            # <br> between checkboxes is ignored and they line up side by side, where
-            # three long labels read as one sentence. A column wrapper is the fix that
-            # stays local to this form.
-            + _field("VRAM", '<div style="display:flex;flex-direction:column;gap:6px;'
-                             'align-items:flex-start">'
-                     + _checkbox("comfy_free_pre", pre,
-                                       "free ComfyUI VRAM before a job that changes the model set",
-                                       "POST /free once a job is claimed and the weights its workflow "
-                                       "loads (its loader nodes, after pins/mapping/LoRAs) are NOT what "
-                                       "this box holds — a gateway restart counts as unknown, ComfyUI "
-                                       "keeps its cache across one. A job loading the same weights "
-                                       "(the same alias, or another one on the same model) keeps them. "
-                                       "Leave on: a node running in its own process (rigging, "
-                                       "Make-It-Animatable) cannot share ComfyUI's cache and OOMs on it.")
-                     + _checkbox("comfy_free", free, "free ComfyUI VRAM after each media job",
-                                       "POST /free when a job ends, even if no media job follows — only "
-                                       "needed where an LLM shares this GPU, since a llama-swap load "
-                                       "aborts on VRAM ComfyUI still holds. Skipped when the queued job "
-                                       "this box will take next wants the alias it just ran.")
-                     + _checkbox("llm_unload", unload, "unload LLMs before media jobs",
-                                          "GET /unload on this host's LLM backends before a generation "
-                                          "starts (llama-swap). Rarely needed — the swap TTL usually "
-                                          "clears the model first.")
-                     + "</div>")
-            + f"<p class='hint'>Defaults: routing consideration ON · free-before-job ON · "
-              f"free-after-job {'ON (shared box)' if shared else 'OFF (dedicated box)'} · "
-              "unload-before OFF. Free-before-job is the one that applies to a dedicated box too; "
-              "the rest only matters when an LLM shares this GPU.</p>"
+
+# General form checkbox ↔ the row's policy flag (scheduler.HOST_FLAGS / store.HOST_FLAG_FIELDS)
+_HOST_FLAG_FORM = (("avoid_llm", "avoid_llm_during_media"), ("comfy_free_pre", "comfy_free_before_job"),
+                   ("comfy_free", "comfy_free_after_job"), ("llm_unload", "llm_unload_before_media"))
+
+
+def _general_form(row: dict, vals: Optional[dict] = None, err: str = "") -> str:
+    """The General tab's form (POST /ui/backends/host-save2): the backend ROW — name,
+    address, label, the host-level limits and, only with a ComfyUI facet, the GPU/VRAM
+    policy. The flags' defaults follow 'shared', derived from the row's CURRENT facets
+    wherever it is needed (here and in the save) — never round-tripped through the form:
+    a facet added or removed between render and Save would otherwise flip which value
+    counts as the default. 'vals' = a refused Save's typed values (shown as typed)."""
+    v = vals or {}
+    name = str(row.get("name") or "")
+    facets = row.get("facets") or []
+    shared = _host_is_shared(facets)
+    g = lambda k: str(v[k]) if k in v else ("" if row.get(k) is None else str(row.get(k)))
+    par = v["parallel_facets"] if "parallel_facets" in v else row.get("parallel_facets") is not False
+    out = (f'<form action="/ui/backends/host-save2" method="post" data-guard>'
+           f'<input type="hidden" name="row" value="{_esc(name)}">'
+           f'<div class="formbar"><h3>General</h3>{_btn("Save", submit=True)}</div>'
+           + _form_err(err)
+           + _field("name", _inp("name", g("name")),
+                    hint=(f"A managed host's backend is named after it ({_esc(row.get('managed'))})."
+                          if row.get("managed") else
+                          "The backend's display name — aliases and logs use the facets' "
+                          "routing names, not this."))
+           + _field("address", _inp("address", g("address"),
+                                    placeholder="192.168.8.40 or api.anthropic.com"),
+                    hint="IP or host name of the box or API. Each facet's URL is derived from "
+                         "it unless the facet overrides it.")
+           + _field("label", _inp("label", g("label"), placeholder="e.g. K12 box"))
+           + _field("max_concurrent", _inp("max_concurrent", g("max_concurrent"),
+                                           placeholder="blank = no backend-wide cap", typ="number"),
+                    hint="Cap on the work running on this backend, ALL its facets together. "
+                         "A facet's own cap still applies.")
+           + _field("discovery interval s", _inp("discovery_interval_s", g("discovery_interval_s"),
+                                                 placeholder="blank = type default", typ="number"),
+                    hint="Default for the facets that set no interval of their own.")
+           + _field("facets", _checkbox("parallel_facets", bool(par),
+                                        "facets may be routed at the same time",
+                                        "off: while one facet works, every other facet of this "
+                                        "backend counts as busy (one GPU, one job)")))
+    if any(f.get("type") == "comfyui" for f in facets):
+        fl = {}
+        for fk, k in _HOST_FLAG_FORM:
+            if fk in v:
+                fl[k] = bool(v[fk])
+            else:
+                fl[k] = scheduler.host_flag(store.host_meta(row), k, shared)
+        out += (_field("routing", _checkbox("avoid_llm", fl["avoid_llm_during_media"],
+                                            "avoid LLM routing during media jobs",
+                                            "while this host's ComfyUI is generating, its LLM "
+                                            "backends are tried LAST (never skipped) — a llama-swap "
+                                            "model load would abort on the VRAM the generation holds"))
+                # the three VRAM policies stack VERTICALLY: '.control' is a flex ROW
+                + _field("VRAM", '<div style="display:flex;flex-direction:column;gap:6px;'
+                                 'align-items:flex-start">'
+                         + _checkbox("comfy_free_pre", fl["comfy_free_before_job"],
+                                     "free ComfyUI VRAM before a job that changes the model set",
+                                     "POST /free once a job is claimed and the weights its workflow "
+                                     "loads (its loader nodes, after pins/mapping/LoRAs) are NOT what "
+                                     "this box holds — a gateway restart counts as unknown. A job "
+                                     "loading the same weights keeps them. Leave on: a node running "
+                                     "in its own process (rigging, Make-It-Animatable) cannot share "
+                                     "ComfyUI's cache and OOMs on it.")
+                         + _checkbox("comfy_free", fl["comfy_free_after_job"],
+                                     "free ComfyUI VRAM after each media job",
+                                     "POST /free when a job ends, even if no media job follows — "
+                                     "only needed where an LLM shares this GPU, since a llama-swap "
+                                     "load aborts on VRAM ComfyUI still holds. Skipped when the "
+                                     "queued job this box takes next wants the alias it just ran.")
+                         + _checkbox("llm_unload", fl["llm_unload_before_media"],
+                                     "unload LLMs before media jobs",
+                                     "GET /unload on this host's LLM backends before a generation "
+                                     "starts (llama-swap). Rarely needed — the swap TTL usually "
+                                     "clears the model first.")
+                         + "</div>")
+                + f"<p class='hint'>Defaults: routing consideration ON · free-before-job ON · "
+                  f"free-after-job {'ON (shared box)' if shared else 'OFF (dedicated box)'} · "
+                  "unload-before OFF. Free-before-job applies to a dedicated box too; the rest "
+                  "only matters when an LLM shares this GPU.</p>")
+    return _scope_ids(out + "</form>", "g" + _pid(name))
+
+
+def _facets_table(row: dict, bmap: dict) -> str:
+    """The General tab's facet list (outside the form, live): symbol, type, routing name,
+    effective URL, and a POST "remove" (the facet delete, its reference handling
+    included)."""
+    name = str(row.get("name") or "")
+    facets = sorted(row.get("facets") or [], key=lambda f: (str(f.get("type")), str(f.get("name"))))
+    if not facets:
+        return (f'<div data-k="gfacets-{_esc(name)}"><p class="muted">No facets yet — add one '
+                "with <b>+</b> in the tab bar.</p></div>")
+    trs = ""
+    for f in facets:
+        bid = _bid(f)
+        b = bmap.get(bid)
+        st, why = facet_state(b) if b is not None else ("off", "not live yet")
+        url = str(f.get("url") or "")
+        if _facet_managed(f):
+            eff = (_esc((b or {}).get("url") or url)
+                   + ' <span class="muted">(managed host tunnel)</span>')
+        elif url:
+            eff = _esc(url)
+        else:
+            d = store.derive_facet_url(row.get("address") or "", f.get("type", "openai"))
+            eff = (f'<span class="muted" title="derived from the address">{_esc(d)}</span>' if d
+                   else '<span class="bad">no URL — set one in its tab</span>')
+        ask = f"Remove facet {f.get('name')} ({f.get('type', 'openai')}) from {name}?"
+        trs += (f'<tr data-k="gf-{_esc(bid)}">'
+                f'<td><span class="fdot {st}" title="{_esc(why)}">●</span></td>'
+                f'<td>{_esc(_facet_type_label(f.get("type", "openai")))}</td>'
+                f'<td><code>{_esc(f.get("name"))}</code></td><td>{eff}</td>'
+                f'<td>{_btn("remove", f"/ui/backends/delete?id={_q(bid)}", "danger", sm=True, confirm=ask)}'
+                "</td></tr>")
+    return (f'<div data-k="gfacets-{_esc(name)}"><div class="grouphdr">Facets</div>'
+            f'<table><tr><th></th><th>type</th><th>routing name</th><th>URL</th><th></th></tr>'
+            f'{trs}</table></div>')
+
+
+def _host_delete_block(row: dict) -> str:
+    """'Delete backend': a POST, allowed only for a row without facets that is no
+    managed host's — otherwise shown disabled, with the reason."""
+    name = str(row.get("name") or "")
+    why = ""
+    if row.get("managed"):
+        why = (f"it is managed host {row.get('managed')}'s backend — delete the managed host "
+               "first (Managed hosts section)")
+    elif row.get("facets"):
+        why = "remove its facets first"
+    if why:
+        btn = (f'<button type="button" class="btn danger sm" disabled title="{_esc(why)}">'
+               "Delete backend</button>"
+               f' <span class="muted">Delete: {_esc(why)}.</span>')
+    else:
+        btn = _btn("Delete backend", f"/ui/backends/host-delete?b={_q(name)}", "danger", sm=True,
+                   confirm=f"Delete backend {name}?")
+    return f'<div class="tacts" data-k="ghdel-{_esc(name)}">{btn}</div>'
+
+
+def _facet_status(b: Optional[dict], fac: dict) -> str:
+    """A facet tab's live block (outside its form): the state as badges + the facts,
+    whether it is in routing, and its actions as POST buttons on the existing handlers
+    with their existing rules — drain / cancel drain / bring online (stepping aside while
+    the power control owns the facet), restart ComfyUI, RunPod probe, the power line."""
+    bid = _bid(fac)
+    k = f"fst-{_esc(bid)}"
+    if b is None:
+        return (f'<div class="fstatus" data-k="{k}"><p class="muted">Not live yet — the '
+                "gateway has not picked this facet up (a moment after a Save).</p></div>")
+    st, why = facet_state(b)
+    kind = {"ok": "ok", "bad": "bad", "off": "muted", "warn": "warn"}[st]
+    if not b.get("healthy") and b.get("enabled") and st == "bad":
+        badge = _down_badge(b.get("error"))
+    else:
+        badge = _badge(why, kind)
+    badge += _filter_badge(b.get("models_filtered")) + _extras_badge(b.get("models_added"))
+    routing = ("in routing" if b.get("enabled") and not b.get("draining") else
+               ("draining — leaves routing when idle" if b.get("draining") else "not in routing"))
+    draining = b.get("draining")
+    pw = b.get("power") if isinstance(b.get("power"), dict) else {}
+    pw_lock = bool(pw) and bool(pw.get("running") or pw.get("state") in power.RUNNING
+                                or pw.get("state") in (power.OFF, power.HUNG)
+                                or pw.get("held"))
+    q = _q(bid)
+    acts = ""
+    if draining:
+        acts += _btn("Cancel drain", f"/ui/backends/undrain?id={q}", "secondary", sm=True,
+                     title="Put it back in rotation")
+    elif pw_lock:
+        pass        # the power control owns it: no plain drain / enable (main refuses too)
+    elif b.get("enabled"):
+        acts += _btn("Take offline", f"/ui/backends/drain?id={q}", "secondary", sm=True,
+                     title="Drain: stop new requests now, disable once in-flight work is done",
+                     confirm=f"Take {b['name']} offline once idle? New requests stop now; "
+                             "in-flight requests finish first.")
+    else:
+        acts += _btn("Bring online", f"/ui/backends/enable?id={q}", sm=True,
+                     title="Enable — the next discovery poll puts it into routing")
+    if b.get("type") == "comfyui" and b.get("enabled"):
+        acts += _btn("Restart ComfyUI", f"/ui/backends/restart?id={q}", "secondary", sm=True,
+                     title="Restart the ComfyUI service (ComfyUI-Manager reboot)",
+                     confirm=f"Restart ComfyUI on {b['name']}? Pending prompts there are lost.")
+    if b.get("type") == "runpod" and b.get("enabled"):
+        acts += _btn("Probe", f"/ui/backends/runpod-probe?id={q}", "secondary", sm=True,
+                     title="Run one info job on the endpoint (nodes, models, worker version — "
+                           "the real-GPU smoke test of a new image)",
+                     confirm=f"Probe {b['name']}? This starts a RunPod worker — a few cents.")
+    facts = " · ".join(_facet_facts(b))
+    # the routing line, unless the state badge already says it ("disabled — not in routing")
+    rt = "" if routing in why else f' <span class="muted">· {_esc(routing)}</span>'
+    return (f'<div class="fstatus" data-k="{k}"><p>{badge}{rt}'
+            f'</p><p class="hint" style="margin:2px 0 6px">{_esc(facts)}</p>'
+            + (f'<div class="tacts">{acts}</div>' if acts else "")
+            + _power_line(b) + "</div>")
+
+
+def _facet_form(fac: dict, row: dict, err: str = "", raw: Optional[dict] = None,
+                groups: Optional[tuple] = None, orig: Optional[str] = None) -> str:
+    """One facet tab's form (POST /ui/backends/save): the fields of THIS facet's type
+    only, as sections in one pane. Hidden: the identity it edits ('orig'), its backend
+    ('host_row'), its type (fixed — changing the type = remove + add) and the field
+    groups it renders ('groups', see _FACET_GROUPS) — backend_save touches only those.
+    'fac' = the stored facet, or a refused Save's merged values (then 'err' says why and
+    'raw' holds the posted form: sampling inputs re-shown exactly as typed; 'groups' the
+    groups that form carried, so the re-shown form carries the same ones)."""
+    t = fac.get("type", "openai")
+    groups = tuple(groups) if groups is not None else _facet_groups(fac)
+    bid = orig or _bid(fac)             # the identity edited (a refused rename shows the new name)
+    g = lambda k, d="": str(fac.get(k) if fac.get(k) is not None else d)
+    gb = lambda k: bool(fac.get(k))
+    rowname = str(row.get("name") or "")
+    managed = _facet_managed(fac)
+    derived = store.derive_facet_url(row.get("address") or "", t)
+    url = g("url").rstrip("/")
+    if managed:
+        url_ctl = _field("URL", _inp("url", g("url"), readonly=True),
+                         hint="The managed host's tunnel end — derived by the gateway; kept as it is.")
+    else:
+        shown = "" if url == derived else url
+        url_ctl = _field("URL", _inp("url", shown,
+                                     placeholder=derived or "required — e.g. http://host:8080"),
+                         hint=(f"Blank = derived from the address: <code>{_esc(derived)}</code>. "
+                               "Type a URL to override it." if derived else
+                               "No default for this type at this address — type the full URL"
+                               + (" (https://api.runpod.ai/v2/&lt;endpoint id&gt;)." if t == "runpod"
+                                  else ".")))
+    hid = (f'<input type="hidden" name="orig" value="{_esc(bid)}">'
+           f'<input type="hidden" name="host_row" value="{_esc(rowname)}">'
+           f'<input type="hidden" name="type" value="{_esc(t)}">'
+           f'<input type="hidden" name="groups" value="{_esc(" ".join(groups))}">')
+    cmod = adapters.cloud_module(t) if t in adapters.CLOUD_TYPES else None
+    num = lambda x: str(int(x)) if float(x) == int(x) else str(x)
+    out = (f'<form action="/ui/backends/save" method="post" data-guard>{hid}'
+           f'<div class="formbar"><h3>{_esc(_facet_type_label(t))} · {_esc(fac.get("name"))}</h3>'
+           f'{_btn("Save", submit=True)}</div>'
+           + _form_err(err)
+           + _field("routing name", _inp("name", g("name")),
+                    hint="The name aliases, the model list (<code>name/model</code>) and the logs "
+                         "use for this facet. A rename re-points the aliases.")
+           + _field("type", f'<span>{_type_badge(t)}</span>',
+                    hint="Fixed for an existing facet — to change it, remove the facet and add "
+                         "one of the other type.")
+           + url_ctl
+           # Never rendered back (a secret): blank keeps the stored key, "clear" removes it.
+           + _field("api key", _inp("api_key", "", typ="password",
+                                    placeholder=("•••• set — blank keeps it" if fac.get("api_key")
+                                                 else "optional — cloud backends"))
+                    + _checkbox("api_key_clear", False, "clear", "remove the stored key on Save"))
+           # A billing type bills per request/task/second: 'paid' is not a choice there —
+           # shown checked + disabled (NOT submitted; backend_save forces it).
+           + _field("cost tier", ('<label class="ckbox"><input type="checkbox" name="paid" value="1" '
+                                  'checked disabled> paid — always, this backend bills per request, '
+                                  'task or second</label>')
+                    if t in adapters.BILLING_TYPES else
+                    _checkbox("paid", gb("paid"), "paid — used only when no unpaid backend is free"))
+           + _field("max_concurrent", _inp("max_concurrent", g("max_concurrent"),
+                                           placeholder="optional, e.g. 1", typ="number"),
+                    hint="This facet only — the backend's cap over all its facets is in General.")
+           + _field("discovery interval s", _inp("discovery_interval_s", g("discovery_interval_s"),
+                                                 placeholder="blank = backend / type default",
+                                                 typ="number"),
+                    hint="Seconds between two discovery polls while healthy. Blank: the "
+                         "backend's interval (General), else LAN backends follow the health "
+                         f"check, cloud catalogs {int(adapters.CLOUD_CATALOG_INTERVAL_S)} s, "
+                         f"Meshy/Tripo credits {int(adapters.CLOUD_BALANCE_INTERVAL_S)} s.")
+           # ── Models (every type) ─────────────────────────────────────────────────────
+           + '<div class="grouphdr">Models</div>'
+           + _field("model whitelist", _inp("models_allow", g("models_allow"), placeholder="gpt-*, claude-*"))
+           + _field("model blacklist", _inp("models_deny", g("models_deny"), placeholder="*-embed, *:free"))
+           + _field("extra models", _inp("models_extra", g("models_extra"),
+                                         placeholder="Whisper-V3-Turbo-NPU2, Embedding-Gemma-300M-NPU2"))
+           + "<p class='hint'><b>whitelist / blacklist</b>: comma-separated globs applied to what "
+             "discovery finds (a ComfyUI checkpoint list too); the whitelist runs first, the "
+             "blacklist wins. A filter that matches nothing leaves the facet <b>healthy with no "
+             "models</b>. <b>extra models</b>: exact ids this facet serves without listing them — "
+             "a typo here is silent: the id routes, and the backend rejects it.</p>")
+    if "llm" in groups:
+        out += ('<div class="grouphdr">LLM</div>'
+                + _field("decision models", _inp("decision_models", g("decision_models"),
+                                                 placeholder="typesafe/jev-1.14, laya"),
+                         hint="Comma-separated globs of the models that answer "
+                              "<code>POST /v1/systemone</code> — and nothing else. Blank = none.")
+                + _field("discovery filters",
+                         _checkbox("chat_only", gb("chat_only"), "chat_only",
+                                   "keep only models with type==chat (skip image/video/embedding)")
+                         + _checkbox("serverless_only", gb("serverless_only"), "serverless_only",
+                                     "keep only priced models (skip dedicated-only; OpenRouter :free)"))
+                + _field("list models under bare id", _checkbox("local", gb("local"), "local"),
+                         hint="Also list each model under its plain id; several local facets "
+                              "sharing an id then form one entry routed across them with failover.")
+                + _field("context windows",
+                         _textarea("model_context", g("model_context"), rows=3,
+                                   placeholder="glm-*=32768\nqwen3.8-flash-next-ple4=131072"),
+                         hint="One <code>model-glob=tokens</code> per line, published as "
+                              "<code>context_length</code> in <code>/v1/models</code>; beats what "
+                              "discovery learned.")
+                + _field("prices per 1M tokens",
+                         _textarea("model_pricing", g("model_pricing"), rows=3,
+                                   placeholder="gpt-5.5=1.25/10\nclaude-sonnet-*=3/15/0.30/3.75"),
+                         hint="One <code>model-glob=input/output[/cache read[/cache write]]</code> "
+                              "per line, USD per million tokens; beats the discovered price list."))
+    if "sampling" in groups:
+        out += (f'<details class="optblock"{" open" if fac.get("sampling_defaults") else ""}>'
+                "<summary>Sampling defaults <span class='muted'>— used when the caller sends "
+                "none</span></summary>"
+                + _sampling_inputs(fac.get("sampling_defaults"), raw=raw)
+                + "<p class='hint'>Filled into every chat request to this facet for keys the "
+                  "caller did <b>not</b> send (a client value and an alias default always win). "
+                  "Re-derived per backend, so a failover uses the new backend's values.</p>"
+                + "</details>")
+    if "comfy" in groups:
+        out += ('<div class="grouphdr">ComfyUI</div>'
+                + _field("comfy input dir", _inp("comfy_input_dir", g("comfy_input_dir"),
+                                                 placeholder="e.g. /home/kai/ComfyUI/input"),
+                         hint="Absolute path to this ComfyUI's <b>input</b> directory — required "
+                              "for uploaded file inputs that need an absolute path.")
+                + _field("self retries", _inp("self_retries", g("self_retries"), placeholder="0",
+                                              typ="number"),
+                         hint="A connection-type fault mid-job retries the SAME backend this many "
+                              "times before failing over. Blank/0 = fail over at once.")
+                + _field("comfy watchdog",
+                         _checkbox("auto_restart", gb("auto_restart"), "auto_restart",
+                                   "restart the ComfyUI service automatically when the executor is stuck"))
+                + _field("restart cooldown s", _inp("restart_cooldown_s", g("restart_cooldown_s"),
+                                                    placeholder="600", typ="number"))
+                + _field("stuck after s", _inp("stuck_after_s", g("stuck_after_s"),
+                                               placeholder="90", typ="number"))
+                + _field("max wait s", _inp("max_wait", g("max_wait"), placeholder="600", typ="number"),
+                         hint="Caps ONE generation: how long the gateway polls for a submitted "
+                              "prompt before it gives up (spent per candidate backend).")
+                + _field("poll interval s", _inp("poll_interval", g("poll_interval"),
+                                                 placeholder="1", typ="number", step="0.1")))
+    if "cloud" in groups:
+        out += ('<div class="grouphdr">Cloud task API</div>'
+                + _field("max wait s", _inp("cloud_max_wait", g("max_wait"), typ="number",
+                                            placeholder=num(cmod.MAX_WAIT_DEFAULT) if cmod else "900")))
+        if t in ("meshy", "tripo") or t in adapters.DYNAMIC_CATALOG_TYPES:
+            out += _field("poll interval s", _inp("cloud_poll_interval", g("poll_interval"),
+                                                  typ="number", step="0.5",
+                                                  placeholder=num(cmod.POLL_INTERVAL_DEFAULT) if cmod else "5"))
+        if cmod is not None and getattr(cmod, "BACKEND_HINT", ""):
+            out += f"<p class='hint'>{cmod.BACKEND_HINT}</p>"
+    if "arliai" in groups:
+        out += _field("max image pixels", _inp("max_image_pixels", g("max_image_pixels"),
+                                               typ="number", placeholder="3000000"),
+                      hint="Core: 3,000,000 pixels per image generation. Blank uses that limit; "
+                           "larger requests are refused, not resized.")
+    if "runpod" in groups:
+        vnames = set(_volume_names())
+        if g("volume"):
+            vnames.add(g("volume"))         # a refused unknown selection stays visible
+        out += ('<div class="grouphdr">RunPod Serverless</div>'
+                + _field("volume", _select("volume", [("", "(none)")] + [(n, n) for n in sorted(vnames)],
+                                           g("volume")),
+                         hint="Models sync to this volume before aliases can run. Blank = ungated.")
+                + _field("max wait s", _inp("rp_max_wait", g("max_wait"), placeholder="600", typ="number"))
+                + _field("poll interval s", _inp("rp_poll_interval", g("poll_interval"),
+                                                 placeholder="2", typ="number", step="0.5"))
+                + _field("queue max s", _inp("queue_max_s", g("queue_max_s"), placeholder="300",
+                                             typ="number"))
+                + _field("cost per hour $", _inp("cost_per_hour", g("cost_per_hour"),
+                                                 placeholder="e.g. 1.75", typ="number", step="0.01"))
+                + "<p class='hint'><b>max wait s</b> is the job's execution timeout at RunPod too; "
+                  "a job still <b>queued</b> after <b>queue max s</b> is cancelled (free) and fails "
+                  "over. <b>cost per hour</b> makes the job view show a LOWER-bound estimate. Use "
+                  "<b>Probe</b> above after every new worker release.</p>")
+    if "anthropic" in groups:
+        models = fac.get("models")
+        out += ('<div class="grouphdr">Anthropic</div>'
+                + "<p class='bad' style='margin:0 0 10px'><b>Licence boundary.</b> A Claude "
+                  "<b>subscription</b> token is licensed for your own use of Claude Code — "
+                  "<b>not</b> for re-serving Claude to other clients or people. This facet is "
+                  "reachable through <code>/v1/messages</code> only; keep it that way, and don't "
+                  "hand its gateway key to third parties.</p>"
+                + _field("auth mode", _select("auth_mode", [
+                    ("subscription", "subscription — claude setup-token (OAuth)"),
+                    ("api_key", "api key — console.anthropic.com"),
+                    ("passthrough", "client OAuth — Claude Code login")],
+                    g("auth_mode", "subscription")),
+                    hint="How the credential in <b>api key</b> is sent: subscription → "
+                         "<code>Authorization: Bearer</code> + the OAuth beta header; api key → "
+                         "<code>x-api-key</code>; client OAuth needs no key — the client's own "
+                         "token is forwarded to this facet only.")
+                + _field("models", _inp("models", ", ".join(models) if isinstance(models, list)
+                                        else g("models"),
+                                        placeholder="claude-sonnet-5, claude-opus-5"),
+                         hint="Comma-separated exact model ids — required for client OAuth (no "
+                              "discovery without a client token), else the fallback when "
+                              "discovery is denied.")
+                + "<p class='hint'>A verbatim passthrough: sampling defaults, the reasoning "
+                  "toggle and cache rewriting are deliberately not applied.</p>")
+    if "power" in groups:
+        out += _power_section(fac, bid)
+    return _scope_ids(out + "</form>", "f" + _pid(bid))
+
+
+def _facet_caption(fac: dict, row: dict) -> str:
+    """A facet tab's caption: the type label, plus the routing name when it differs from
+    the row's name or the row has several facets of that type."""
+    t = fac.get("type", "openai")
+    same = sum(1 for f in row.get("facets") or [] if f.get("type", "openai") == t)
+    lbl = _facet_type_label(t)
+    if fac.get("name") != row.get("name") or same > 1:
+        lbl += f" · {fac.get('name')}"
+    return lbl
+
+
+def _backend_detail(row: dict, bmap: dict, tab: str = "", *, general: str = "",
+                    forms: Optional[dict] = None, note: str = "") -> str:
+    """The right column for backend 'row': header, the tab bar (General, one tab per
+    facet, "+" to add one) and every pane in the DOM (only 'display' switches, _TABS_JS).
+    'tab' = the tab to open first (the ?tab= of a redirect, a refused Save's tab) — the
+    bar carries it as data-tab-init, which _TABS_JS applies ONCE at load. 'general' /
+    'forms' {tab key: html} replace a form with a refused Save's typed version."""
+    forms = forms or {}
+    name = str(row.get("name") or "")
+    facets = sorted(row.get("facets") or [], key=lambda f: (str(f.get("type")), str(f.get("name"))))
+    keys = ["general"] + [_tab_key(f) for f in facets]
+    first = tab if tab in keys else "general"
+    btns = "".join(
+        f'<button type="button" class="btab{" on" if k == first else ""}" data-tab="{_esc(k)}">'
+        f'{_esc(lbl)}</button>'
+        for k, lbl in [("general", "General")] + [(_tab_key(f), _facet_caption(f, row)) for f in facets])
+    if row.get("managed"):
+        add = ('<span class="muted" style="align-self:center;padding:0 8px" title="Services on a '
+               'managed host are added on its managed-host tab (next phase)">+</span>')
+    else:
+        add = _add_select(f"/ui/backends/facet-add?b={_q(name)}&type=",
+                          '<option value="">+ facet</option>'
+                          + "".join(f'<option value="{_esc(t)}">{_esc(_facet_type_label(t))}</option>'
+                                    for t in _facet_types()))
+    init = f' data-tab-init="{_esc(tab)}"' if tab in keys else ""
+    bar = f'<div class="btabs" id="btabs"{init}>{btns}{add}</div>'
+    pane = lambda k: (f'<div class="bpane" data-btab="{_esc(k)}" data-k="pane-{_pid(k)}"'
+                      + ("" if k == first else ' style="display:none"') + ">")
+    lab = f' <span class="muted">{_esc(row.get("label"))}</span>' if row.get("label") else ""
+    mg = (" " + _badge(f"managed host {row.get('managed')}", "muted")) if row.get("managed") else ""
+    out = (f'<div class="formbar"><h2>{_esc(name)}{lab}{mg}</h2></div>'
+           + (f'<p class="hint" role="status">{note}</p>' if note else "")
+           + bar
+           + pane("general")
+           + f'<div data-live-skip data-k="gform-{_pid(name)}">{general or _general_form(row)}</div>'
+           + _facets_table(row, bmap) + _host_delete_block(row) + "</div>")
+    for f in facets:
+        k = _tab_key(f)
+        out += (pane(k) + _facet_status(bmap.get(_bid(f)), f)
+                + f'<div data-live-skip data-k="fform-{_pid(k)}">{forms.get(k) or _facet_form(f, row)}</div>'
+                + "</div>")
+    return out
+
+
+
+def _address_problem(address: str) -> str:
+    """Why an address is not one ("" = fine): a host name or IP — no scheme, path, port
+    or blank inside (the facet URLs are built from it)."""
+    a = address.strip()
+    if not a:
+        return ""
+    if re.search(r"[\s/?#@]", a) or "://" in a:
+        return f"address: '{a}' is not a host name or IP (no http://, path or spaces)"
+    if ":" in a.strip("[]"):
+        try:
+            ipaddress.ip_address(a.strip("[]"))
+        except ValueError:
+            return f"address: '{a}' carries a port — the port belongs to the facet URL"
+    return ""
+
+
+def _new_backend_form(vals: Optional[dict] = None, err: str = "") -> str:
+    """"+ New" (and a scan finding's "Add"): name, address and an optional first facet.
+    Choosing the type fills an EMPTY address with the vendor's host (cloud APIs). A
+    scan finding also carries its URL (stored on the facet when it is not the derived
+    one) and, for an OpenAI-compatible server, 'local' (a LAN server is local)."""
+    v = vals or {}
+    hosts = {t: urlsplit(u).hostname or "" for t, u in store.VENDOR_URLS.items()}
+    opts = '<option value="">(none — add facets later)</option>' + "".join(
+        f'<option value="{_esc(t)}"{" selected" if v.get("type") == t else ""}>'
+        f'{_esc(_facet_type_label(t))}</option>' for t in _facet_types())
+    tsel = (f'<select name="type" data-vendor-hosts="{_esc(_js_json(hosts))}" '
+            "onchange=\"var m=JSON.parse(this.getAttribute('data-vendor-hosts')),"
+            "a=this.form.elements.namedItem('address');"
+            "if(a&&!a.value&&m[this.value])a.value=m[this.value];\">" + opts + "</select>")
+    extra = "".join(f'<input type="hidden" name="{k}" value="{_esc(v.get(k))}">'
+                    for k in ("url", "local") if v.get(k))
+    return (f'<form action="/ui/backends/host-new" method="post" data-guard>{extra}'
+            f'<div class="formbar"><h2>New backend</h2>'
+            f'{_btn("Create", submit=True)}{_btn("Cancel", "/ui/backends", "secondary")}</div>'
+            + _form_err(err)
+            + _field("name", _inp("name", v.get("name", ""), placeholder="evo-x2"))
+            + _field("address", _inp("address", v.get("address", ""),
+                                     placeholder="192.168.8.40 or api.anthropic.com"),
+                     hint="IP or host name; blank is fine for now.")
+            + _field("first facet", tsel,
+                     hint="Optional. Created <b>disabled</b>, with its URL derived from the "
+                          "address — open its tab to check it, then bring it online.")
+            + (f"<p class='hint'>From the scan: <code>{_esc(v.get('url'))}</code></p>"
+               if v.get("url") else "")
             + "</form>")
 
 
-async def host_save(request: Request):
+def _free_facet_name(row: str, btype: str, existing: list) -> str:
+    """The routing name a new facet of 'btype' gets in backend 'row': the row's name when
+    no backend uses it already — names are unique per (name, type), and per (name,
+    generation kind) among generation types (an alias candidate names its backend by
+    name: a comfyui and a runpod 'x' would be ambiguous) — else '<row>-<type>', then
+    '<row>-<type>-2', … ."""
+    gen = btype in adapters.GEN_TYPES
+    kind = adapters.backend_kind({"type": btype})
+
+    def taken(n: str) -> bool:
+        for x in existing:
+            if x.get("name") != n:
+                continue
+            xt = x.get("type", "openai")
+            if xt == btype or (gen and xt in adapters.GEN_TYPES
+                               and adapters.backend_kind({"type": xt}) == kind):
+                return True
+        return False
+    for cand in [row, f"{row}-{btype}"]:
+        if not taken(cand):
+            return cand
+    n = 2
+    while taken(f"{row}-{btype}-{n}"):
+        n += 1
+    return f"{row}-{btype}-{n}"
+
+
+def _add_facet(row: dict, btype: str, url: str = "", local: bool = False) -> str:
+    """Create a DISABLED facet of 'btype' in backend 'row' → its routing name. Its url
+    is stored blank where the address gives a default (derived at runtime), else the
+    given one; a cloud / vendor type fills an EMPTY address with the vendor's host."""
+    rname = str(row.get("name") or "")
+    address = str(row.get("address") or "")
+    vendor = store.VENDOR_URLS.get(btype)
+    if vendor and not address.strip():
+        address = urlsplit(vendor).hostname or ""
+        store.set_backend_host_fields(rname, {"address": address})
+    existing = [*store.list_backends(), *_gateway_info().get("backends", [])]
+    name = _free_facet_name(rname, btype, existing)
+    u = (url or "").strip().rstrip("/")
+    if u and u == store.derive_facet_url(address, btype):
+        u = ""
+    fac = {"name": name, "type": btype, "url": u, "enabled": False,
+           "paid": btype in adapters.BILLING_TYPES}
+    if local and btype == "openai":
+        fac["local"] = True
+    store.upsert_backend(fac, host_row=rname)
+    return name
+
+
+async def backend_facet_add(request: Request):
+    """"+ facet" (POST): a new DISABLED facet of the chosen type in this backend, then
+    its tab. Refused for a managed host's backend (its services come with its own tab)."""
     f = await _form(request)
-    host = (f.get("host", "") or "").strip()
-    if host and store.is_active():
-        label = (f.get("label", "") or "").strip()
-        # `shared` decides which value is the default (and therefore stored or dropped)
-        # — from the LIVE backend list, never the form (see _host_is_shared)
-        binfo = _gateway_info().get("backends", [])
-        shared = _host_is_shared([b for b in binfo if b.get("host") == host])
-        cur = dict(store.get_hosts().get(host) or {})
-        if label:
-            cur["label"] = label
-        else:
-            cur.pop("label", None)
-        # flags store only the NON-default value (defaults: scheduler.HOST_FLAGS — the
-        # table the request path reads) — an untouched host keeps adapting to them.
-        for form_key, store_key in (("avoid_llm", "avoid_llm_during_media"),
-                                    ("comfy_free_pre", "comfy_free_before_job"),
-                                    ("comfy_free", "comfy_free_after_job"),
-                                    ("llm_unload", "llm_unload_before_media")):
-            val = bool(f.get(form_key))
-            if val == scheduler.host_flag_default(store_key, shared):
-                cur.pop(store_key, None)
-            else:
-                cur[store_key] = val
-        store.set_host(host, cur or None)      # empty meta → drop the entry
-        _apply_hosts()                         # refresh main's request-path cache
-        logger.info(f"ui: host '{host}' saved (label={'y' if label else 'n'}, "
-                    f"avoid_llm={'on' if f.get('avoid_llm') else 'OFF'}, "
-                    f"comfy_free_pre={'on' if f.get('comfy_free_pre') else 'OFF'}, "
-                    f"comfy_free={'on' if f.get('comfy_free') else 'off'}, "
-                    f"llm_unload={'on' if f.get('llm_unload') else 'off'})")
-    return RedirectResponse("/ui/backends", status_code=303)
+    rname = (f.get("b") or request.query_params.get("b", "") or "").strip()
+    btype = (f.get("type") or request.query_params.get("type", "") or "").strip()
+    row = store.get_backend_host(rname) if (rname and store.is_active()) else None
+    if row is None:
+        return RedirectResponse(_bk_href("", msg=f"no backend named '{rname}'"), status_code=303)
+    if btype not in _facet_types():
+        return RedirectResponse(_bk_href(rname, msg=f"unknown facet type '{btype}'"), status_code=303)
+    if row.get("managed"):
+        return RedirectResponse(_bk_href(rname, msg="a managed host's services are added on its "
+                                                    "managed-host tab — not in this version yet"),
+                                status_code=303)
+    name = _add_facet(row, btype)
+    _apply_backends()
+    logger.info(f"ui: backend '{rname}': added facet {btype}:{name} (disabled)")
+    return RedirectResponse(_bk_href(rname, f"f:{btype}:{name}"), status_code=303)
+
+
+async def backend_host_new(request: Request):
+    """"+ New" → Create: the backend row and, when a type was chosen, its first facet
+    (disabled, via the add-facet path). Refused (400, the form as typed): a blank or
+    taken name, an address that is not one."""
+    f = await _form(request)
+    vals = {k: (f.get(k, "") or "").strip() for k in ("name", "address", "type", "url", "local")}
+    problems = []
+    if not vals["name"]:
+        problems.append("name is required")
+    elif store.get_backend_host(vals["name"]) is not None:
+        problems.append(f"a backend named '{vals['name']}' already exists — pick another name")
+    ap = _address_problem(vals["address"])
+    if ap:
+        problems.append(ap)
+    if vals["type"] and vals["type"] not in _facet_types():
+        problems.append(f"unknown facet type '{vals['type']}'")
+    if vals["url"] and not re.match(r"^https?://", vals["url"]):
+        problems.append(f"url: '{vals['url']}' is not an http(s) URL")
+    if problems:
+        return await _backends_view({"new": "1"}, detail=_new_backend_form(vals, problems[0]),
+                                    status=400)
+    try:
+        store.create_backend_host(vals["name"], vals["address"])
+    except ValueError as e:
+        return await _backends_view({"new": "1"}, detail=_new_backend_form(vals, str(e)),
+                                    status=400)
+    tab = ""
+    if vals["type"]:
+        row = store.get_backend_host(vals["name"]) or {"name": vals["name"], "address": vals["address"]}
+        fname = _add_facet(row, vals["type"], url=vals["url"], local=bool(vals["local"]))
+        tab = f"f:{vals['type']}:{fname}"
+    _apply_backends()
+    logger.info(f"ui: backend '{vals['name']}' created" + (f" with facet {tab[2:]}" if tab else ""))
+    return RedirectResponse(_bk_href(vals["name"], tab), status_code=303)
+
+
+async def backend_host_delete(request: Request):
+    """"Delete backend" (POST): only a row without facets that is no managed host's —
+    the button says so; this refuses the same way (store.delete_backend_host)."""
+    f = await _form(request)
+    rname = (f.get("b") or request.query_params.get("b", "") or "").strip()
+    row = store.get_backend_host(rname) if (rname and store.is_active()) else None
+    if row is None:
+        return RedirectResponse(_bk_href("", msg=f"no backend named '{rname}'"), status_code=303)
+    if row.get("managed"):
+        return RedirectResponse(_bk_href(rname, msg=f"'{rname}' is managed host "
+                                                    f"{row.get('managed')}'s backend — delete the "
+                                                    "managed host first"), status_code=303)
+    if row.get("facets"):
+        return RedirectResponse(_bk_href(rname, msg=f"'{rname}' still has facets — remove "
+                                                    "them first"), status_code=303)
+    try:
+        store.delete_backend_host(rname)
+    except ValueError as e:
+        return RedirectResponse(_bk_href(rname, msg=str(e)), status_code=303)
+    _apply_backends()
+    logger.info(f"ui: backend '{rname}' deleted")
+    return RedirectResponse(_bk_href("", msg=f"backend {rname} deleted"), status_code=303)
+
+
+async def backend_host_save2(request: Request):
+    """General tab → Save: the backend ROW's name (store.rename_backend_host; refused for
+    a managed host's row — its name follows the managed host), address, label, the
+    host-level limits and — only with a ComfyUI facet — the four GPU/VRAM flags. Blank
+    number = unset; a flag equal to its default is stored as absent (an untouched host
+    keeps following scheduler.HOST_FLAGS); 'shared' from the row's CURRENT facets.
+    Refused (400, the General tab as typed): blank/taken name, managed rename, a bad
+    address or number."""
+    f = await _form(request)
+    orig = (f.get("row", "") or "").strip()
+    row = store.get_backend_host(orig) if (orig and store.is_active()) else None
+    if row is None:
+        return RedirectResponse(_bk_href("", msg=f"no backend named '{orig}' — nothing saved"),
+                                status_code=303)
+    name = (f.get("name", "") or "").strip()
+    address = (f.get("address", "") or "").strip()
+    label = (f.get("label", "") or "").strip()
+    facets = row.get("facets") or []
+    comfy = any(x.get("type") == "comfyui" for x in facets)
+    shared = _host_is_shared(facets)
+    problems = []
+    if not name:
+        problems.append("name is required")
+    elif name != orig:
+        if row.get("managed") and name != row.get("managed"):
+            problems.append(f"'{orig}' is managed host {row.get('managed')}'s backend — its name "
+                            "follows the managed host and cannot be changed here")
+        elif store.get_backend_host(name) is not None:
+            problems.append(f"a backend named '{name}' already exists — pick another name")
+    ap = _address_problem(address)
+    if ap:
+        problems.append(ap)
+    mc, e1 = _int_field(f.get("max_concurrent"), "max_concurrent", "no backend-wide cap", minimum=1)
+    di, e2 = _int_field(f.get("discovery_interval_s"), "discovery interval s", "type default",
+                        minimum=1)
+    problems += [e for e in (e1, e2) if e]
+    parallel = bool(f.get("parallel_facets"))
+    if problems:
+        typed = {"name": name, "address": address, "label": label,
+                 "max_concurrent": (f.get("max_concurrent", "") or "").strip(),
+                 "discovery_interval_s": (f.get("discovery_interval_s", "") or "").strip(),
+                 "parallel_facets": parallel,
+                 **{fk: bool(f.get(fk)) for fk, _k in _HOST_FLAG_FORM}}
+        return await _backends_view({"b": orig}, status=400, sel=orig, tab="general",
+                                    general=_general_form(row, typed, problems[0]))
+    fields = {"address": address or None, "label": label or None, "max_concurrent": mc,
+              "discovery_interval_s": di,
+              "parallel_facets": None if parallel else False}     # absent = on (the default)
+    if comfy:
+        for fk, k in _HOST_FLAG_FORM:
+            val = bool(f.get(fk))
+            fields[k] = None if val == scheduler.host_flag_default(k, shared) else val
+    try:
+        if name != orig:
+            store.rename_backend_host(orig, name)
+        store.set_backend_host_fields(name, fields)
+    except ValueError as e:
+        return await _backends_view({"b": orig}, status=400, sel=orig, tab="general",
+                                    general=_general_form(row, {"name": name, "address": address,
+                                                                "label": label}, str(e)))
+    _apply_backends()                      # host limits + labels/flags (apply_hosts) rebuilt
+    logger.info(f"ui: backend '{orig}' saved" + (f" (renamed to '{name}')" if name != orig else ""))
+    return RedirectResponse(_bk_href(name, "general"), status_code=303)
+
+
+
+async def _backends_view(qp, detail: Optional[str] = None, status: int = 200,
+                         notice: Optional[str] = None, sel: Optional[str] = None,
+                         tab: str = "", general: str = "",
+                         forms: Optional[dict] = None) -> HTMLResponse:
+    """The Backends tab. Left: the backend table, then (this phase) the managed-hosts,
+    RunPod-volume and scan sections. Right: the selected backend ('?b=<row>', '?tab=' =
+    its first tab) — or '?new=1' / a managed-host / volume form. 'detail' replaces the
+    right column outright (a refused new-backend form); 'general' / 'forms' replace one
+    form of the open backend with a refused Save's typed version, shown on tab 'tab'
+    (those pages are never live: their URL is the POST action). 'notice' = why a POST
+    action was refused, shown on top. The old '?edit=<type:name>' opens the facet's
+    backend on its tab (links that name only a facet keep working)."""
+    binfo = _gateway_info().get("backends", [])
+    bmap = {_bid(b): b for b in binfo}
+    rows = store.list_backend_hosts() if store.is_active() else []
+    refused = detail is not None or bool(general) or bool(forms)
+    sel = sel if sel is not None else (qp.get("b", "") or "")
+    tab = tab or (qp.get("tab", "") or "")
+    note = ""
+    edit_id = qp.get("edit", "") or ""
+    if edit_id and not sel:
+        en, et = _parse_bid(edit_id)
+        sel = _facet_row(edit_id) or ""
+        tab = tab or (f"f:{et}:{en}" if sel else "")
+    # a managed host card's "+ … on this host" (GET ?new=1&type=&host=<managed host>):
+    # that host's backend, with the reason nothing can be added from here yet
+    mhost_add = bool(qp.get("new")) and bool(qp.get("host"))
+    if mhost_add and not sel:
+        mr = next((r for r in rows if r.get("managed") == qp.get("host")), None)
+        sel = mr["name"] if mr else ""
+        note = ("A service on a managed host is added on that host's managed-host tab of "
+                "this page, which comes with the next version of the console — it cannot be "
+                "added here yet.")
+    static = (refused or notice is not None or (bool(qp.get("new")) and not mhost_add)
+              or bool(qp.get("mhost")) or bool(qp.get("mhost_new")))
+    row = next((r for r in rows if r.get("name") == sel), None) if sel else None
+    scan_st = _scan_status()
+    tviews = _host_views()
+    vviews = [(n, dict(v)) for n in _volume_names() if (v := _volume_view(n)) is not None]
+    if any(isinstance(v.get("plan"), dict) for _n, v in tviews + vviews):
+        # the card's source badges: main's source kinds (memoised there; the first
+        # build is a pass over the share listing — a worker thread, never the loop)
+        try:
+            kinds = await asyncio.to_thread(_model_source_kinds)
+        except Exception as e:                          # noqa: BLE001 — badges, not the tab
+            logger.warning(f"ui: model source kinds unavailable: {type(e).__name__}: {e}")
+            kinds = {}
+        for _n, v in tviews + vviews:
+            v["_src_kinds"] = kinds if isinstance(kinds, dict) else {}
+    # what a console action answered (the buttons redirect here with it) — a refusal
+    # raised before the op's first await only ever shows up here
+    msg = (qp.get("msg", "") or "")[:600]
+    msg_html = (f'<p class="hint" role="status" data-k="backends-msg"><b>{_esc(msg)}</b></p>'
+                if msg else "")
+    if notice:
+        msg_html += f'<p class="bad" role="alert" data-k="backends-notice">{_esc(notice[:600])}</p>'
+    list_html = (f'<div class="bar"><h2>Backends</h2>{_btn("+ New", "/ui/backends?new=1")}'
+                 f'<form action="/ui/backends/scan" method="post" style="display:inline">'
+                 f'{_btn("Scan network", kind="secondary", submit=True)}</form></div>'
+                 + msg_html
+                 + _backends_table(rows, bmap, row["name"] if row else "")
+                 + (_BILLING_LEGEND if any(_backend_billing(b) is not None for b in binfo) else "")
+                 + _managed_hosts_section(tviews)
+                 + _runpod_volumes_section(vviews)
+                 + _scan_panel(scan_st))
+    if detail is not None:
+        pass
+    elif qp.get("new") and not mhost_add:
+        detail = _new_backend_form({k: qp.get(k, "") for k in ("name", "address", "type", "url", "local")})
+    elif qp.get("vol_new"):
+        detail = _volume_form({"new": True})
+    elif qp.get("vol_edit"):
+        vn = qp.get("vol_edit", "")
+        vv = _volume_view(vn)
+        # the form edits the START size (the view's size_gb is RunPod's, 0 before the create)
+        detail = (_volume_form(dict(vv, name=vn, new=False, current_gb=vv.get("size_gb"),
+                                    size_gb=vv.get("start_size_gb", vv.get("size_gb"))))
+                  if vv is not None else _form_err("unknown RunPod volume"))
+    elif qp.get("mhost_new"):
+        detail = _managed_host_form(new=True, provider=qp.get("provider", ""))
+    elif qp.get("mhost"):
+        detail = _managed_host_form(qp.get("mhost", ""), new=False)
+    elif row is not None:
+        detail = _backend_detail(row, bmap, tab, general=general, forms=forms, note=_esc(note))
+    elif sel:
+        detail = f"<h2>Details</h2><p class='bad'>No backend named <b>{_esc(sel)}</b>.</p>"
+    else:
+        detail = ("<h2>Details</h2><p class='hint'>Click a backend in the table to open it, "
+                  "or <b>+ New</b> to add one.</p>")
+    body = (f'<div class="cols"><div class="col">{list_html}</div>'
+            f'<div class="col">{detail}</div></div>')
+    draining_now = any(b.get("draining") for b in binfo)      # watch the count drain → offline
+    # a managed host that is not off (or an op in flight — a start is still 'off' until
+    # its create) changes phase on its own: the card must follow it
+    host_busy = any(v.get("phase") != "off" or v.get("op") for _n, v in tviews)
+    probing = any(((b.get("runpod") or {}).get("probe") or {}).get("state") == "running"
+                  for b in binfo)
+    # live while a volume is being created or synced (incl. 'off': the first create runs
+    # in that phase); a ready volume's card has nothing that moves on its own
+    vol_busy = any(v.get("phase") in ("syncing", "off") or v.get("transfers") or v.get("fetch_job")
+                   for _n, v in vviews)
+    # a power action runs (or a backend is 'starting'): its state changes on its own
+    power_busy = any(isinstance(b.get("power"), dict)
+                     and (b["power"].get("running")
+                          or b["power"].get("state") in power.RUNNING
+                          or b["power"].get("state") == power.STARTING)
+                     for b in binfo)
+    # An open backend keeps the page live too (the table under its editor must follow):
+    # its forms sit in [data-live-skip], so a tick never touches what is being typed.
+    live = 4 if draining_now else (2 if scan_st.get("running") else
+                                   (3 if (host_busy or probing or vol_busy or power_busy)
+                                    else (5 if row is not None else None)))
+    return HTMLResponse(_page("Backends", body, "backends", refresh=None if static else live),
+                        status_code=status)
 
 
 # Keys a sampling default must never set: they drive routing, streaming, the
@@ -3271,63 +3400,97 @@ def _float_field(raw, label: str, blank: str, minimum: float = 0.0) -> tuple:
 
 
 async def backend_save(request: Request):
+    """A facet's Save (its tab's form; also any POST naming the full field set). Only
+    the field groups the POST carries are read (_posted_groups) — a group it does not
+    carry keeps every stored value, its type-cleanup included: the facet form renders
+    only its own type's fields, and an absent field used to read as "cleared". The url:
+    blank, or equal to what the backend's address derives (store.derive_facet_url), is
+    stored as "" — derived at runtime — and refused where there is no default; a facet
+    attached to a managed host keeps its tunnel url (the 'managed' group owns it).
+    Refusals are answered BEFORE the store is touched, with the form as typed (400)."""
     f = await _form(request)
+    G = _posted_groups(f)
     name = (f.get("name", "") or "").strip()
     url = (f.get("url", "") or "").strip().rstrip("/")
     new_type = (f.get("type", "openai") or "openai").strip()
-    url = _provider_url_for(new_type, url)
     orig = (f.get("orig", "") or "").strip()
     oname, otype = _parse_bid(orig) if orig else (name, new_type)
-    # start from the existing store backend (by old identity) so fields we don't render
-    # (e.g. enabled, local_port) survive an edit; merge the form values over it.
-    old = dict(store.get_backend(oname, otype) or store.get_backend(name, new_type) or {})
+    problems = []
+    # start from the stored facet (by old identity) so fields this form does not carry
+    # (enabled, local_port, every group it did not post) survive; merge the form over it
+    old = dict(store.get_backend(oname, otype) or {}) if orig else dict(store.get_backend(name, new_type) or {})
+    if orig and not old:
+        problems.append(f"backend {orig} no longer exists — nothing saved")
     b = dict(old)
     b.pop("thunder", None)       # the pre-managed-hosts Thunder block: nothing reads it
-    # ── the host: a managed host (select) or free text — one `host` stored ──
-    # A managed host's backend is a SERVICE on its VM, reached through the gateway's ssh
-    # tunnel: its url is DERIVED from the tunnel's local port on Save, whatever the
-    # (readonly) field still holds — a typed url would point discovery at a box the
-    # gateway never forwards to.
-    mhost = (f.get("host_managed", "") or "").strip()
-    host_txt = (f.get("host", "") or "").strip()
-    rp_typed = (f.get("remote_port", "") or "").strip()
-    rp, _e = _int_field(rp_typed, "remote port", "required", minimum=1)
-    if rp is not None and not _e and rp > 65535:
-        _e = "not a port"
-    problems = []
-    if mhost:
-        problems += _managed_host_problems(mhost, name, new_type, (oname, otype),
-                                           None if _e else rp, rp_typed)
-    else:
-        # Detached (or never attached): the tunnel URL goes with the host — a backend left
-        # on a 127.0.0.1 port nothing forwards any more looks configured and is dead, so
-        # the real URL must be typed.
-        olp = old.get("local_port")
-        if olp is not None and url == f"http://127.0.0.1:{olp}":
+    # The backend (row) it is in — its address derives the url. An existing facet's row
+    # is where it IS (membership is explicit); a new one names it (host_row).
+    row_name = (store.backend_host_of(oname, otype) if orig else None) or \
+        ((f.get("host_row", "") or "").strip() or None)
+    row = store.get_backend_host(row_name) if row_name else None
+    if row_name and row is None:
+        problems.append(f"backend '{row_name}' no longer exists — nothing saved")
+    address = str((row or {}).get("address") or "")
+    # ── the managed-host attachment (group 'managed'): a managed host (select) or free
+    # text — one 'host' stored. A managed host's backend is a SERVICE on its VM, reached
+    # through the gateway's ssh tunnel: its url is DERIVED from the tunnel's local port
+    # on Save, whatever the (readonly) field still holds.
+    mhost = rp = rp_typed = _e = None
+    if "managed" in G:
+        mhost = (f.get("host_managed", "") or "").strip()
+        host_txt = (f.get("host", "") or "").strip()
+        rp_typed = (f.get("remote_port", "") or "").strip()
+        rp, _e = _int_field(rp_typed, "remote port", "required", minimum=1)
+        if rp is not None and not _e and rp > 65535:
+            _e = "not a port"
+        if mhost:
+            problems += _managed_host_problems(mhost, name, new_type, (oname, otype),
+                                               None if _e else rp, rp_typed)
+        else:
+            # Detached (or never attached): the tunnel URL goes with the host — a backend
+            # left on a 127.0.0.1 port nothing forwards any more looks configured and is
+            # dead, so the real URL must be typed.
+            olp = old.get("local_port")
+            if olp is not None and url == f"http://127.0.0.1:{olp}":
+                url = ""
+    attached = bool(mhost) if "managed" in G else _facet_managed(old)
+    if attached and "managed" not in G:
+        url = str(old.get("url") or "")        # the tunnel end stays the attachment's
+    derived = store.derive_facet_url(address, new_type)
+    if not attached:
+        if url and url == derived:
+            url = ""                            # = the default: derived at runtime
+        elif (new_type in store.VENDOR_URLS and url
+              and url in store.VENDOR_URLS.values()):
+            # ANOTHER vendor's base on a vendor facet (a type switched in a hand-written
+            # POST, a copied form) is never meant: it would send this account's key to
+            # that vendor. Treated as blank — the facet's own vendor is derived.
             url = ""
-    # Every refusal is collected and answered BEFORE the store is touched, with the form
-    # shown again as typed (400) — see _refuse_backend below.
-    # A price rule that does not parse would be dropped at read time (a paid model then
-    # shows "unknown") — refused here instead, so a typo never goes unnoticed.
-    for line in str(f.get("model_pricing", "") or "").splitlines():
-        if line.strip() and not line.strip().startswith("#") and not adapters.parse_model_pricing(line):
-            problems.append(f"price rule '{line.strip()}' is not model-glob=input/output"
-                            "[/cache read[/cache write]] (USD per 1M tokens, non-negative)")
-    if not name or not (url or mhost):
-        problems.insert(0, "name and url are required"
-                        + (" — the tunnel URL goes with the managed host; type the backend's "
-                           "real URL" if old.get("local_port") is not None and not mhost else ""))
+    if not name:
+        problems.insert(0, "name is required")
+    elif not url and not attached and not derived:
+        problems.insert(0, f"url is required: there is no default for a {new_type} facet"
+                        + (f" at '{address}'" if address else " without an address")
+                        + (" — type the backend's real URL (the tunnel URL went with the "
+                           "managed host)" if old.get("local_port") is not None else
+                           " — type the full URL, or set the backend's address (General)"))
+    if "llm" in G:
+        # A price rule that does not parse would be dropped at read time (a paid model
+        # then shows "unknown") — refused here instead, so a typo never goes unnoticed.
+        for line in str(f.get("model_pricing", "") or "").splitlines():
+            if line.strip() and not line.strip().startswith("#") and not adapters.parse_model_pricing(line):
+                problems.append(f"price rule '{line.strip()}' is not model-glob=input/output"
+                                "[/cache read[/cache write]] (USD per 1M tokens, non-negative)")
     if name and (not orig or (name, new_type) != (oname, otype)) and (
             store.get_backend(name, new_type)
             or any(_bid(x) == f"{new_type}:{name}" for x in _gateway_info().get("backends", []))):
         # A new backend (or a rename) onto an existing identity used to MERGE into that
-        # backend's stored row and overwrite it; onto a config backend it silently
-        # created an override of it.
+        # backend's stored row and overwrite it.
         problems.append(f"a {new_type} backend named '{name}' already exists — pick another "
                         "name, or edit that one")
     if name and new_type in adapters.GEN_TYPES:
         # Generation candidates name their backend by NAME, resolved per kind — and
-        # `comfyui` and `runpod` are ONE kind. Two such backends named alike make every
+        # 'comfyui' and 'runpod' are ONE kind. Two such backends named alike make every
         # name-only lookup ambiguous, so local work could silently run (paid) on RunPod.
         kind = adapters.backend_kind({"type": new_type})
         for x in [*store.list_backends(), *_gateway_info().get("backends", [])]:
@@ -3339,6 +3502,7 @@ async def backend_save(request: Request):
                                 "backend may not share its name (alias candidates name their "
                                 "backend by name); pick another name")
                 break
+    # ── core: identity, url, cost tier, the facet's own limits, the api key ──
     b.update({"name": name, "type": new_type, "url": url,
               "paid": new_type in adapters.BILLING_TYPES or bool(f.get("paid"))})
     mc, mc_err = _int_field(f.get("max_concurrent"), "max_concurrent", "unlimited")
@@ -3356,114 +3520,126 @@ async def backend_save(request: Request):
         b["discovery_interval_s"] = di
     else:
         b.pop("discovery_interval_s", None)
-    host = mhost or host_txt
-    if host:
-        b["host"] = host
-    else:
-        b.pop("host", None)                    # blank = derive from the URL host/IP
-    cid = (f.get("comfy_input_dir", "") or "").strip().rstrip("/")
-    if cid:
-        b["comfy_input_dir"] = cid
-    else:
-        b.pop("comfy_input_dir", None)
-    # ── the service on a managed host (hostctl runs it; services.py profiles) ──
-    # The command service's text is kept as typed (a script's whitespace is its own);
-    # only a blank one is "unset". Kept for an openai backend whatever its host, so a
-    # detach does not throw away a setup script someone wrote.
-    for sk in ("svc_setup", "svc_start"):
-        sv = f.get(sk, "") or ""
-        if new_type == "openai" and sv.strip():
-            b[sk] = sv
-        else:
-            b.pop(sk, None)
-    sh = (f.get("svc_health", "") or "").strip()
-    if new_type == "openai" and sh:
-        b["svc_health"] = sh
-    else:
-        b.pop("svc_health", None)               # blank = services.HEALTH_DEFAULT
-    if mhost:
-        b["remote_port"] = rp if (rp is not None and not _e) else rp_typed
-        for dk, dv in _MANAGED_COMFY_DIRS.items():
-            if new_type == "comfyui" and not b.get(dk):
-                b[dk] = dv
-        prof = services.profile_for(b)
-        if prof is not None and not problems:
-            problems += prof.validate(b)       # fixed texts — never the admin's own
-        if not problems:
-            try:
-                lp = _assign_local_port(name, new_type,
-                                        (oname, otype) if orig else None)
-            except Exception as e:              # the range is exhausted
-                problems.append(f"no local port for the tunnel: {e}")
-            else:
-                b["local_port"] = lp
-                b["url"] = url = f"http://127.0.0.1:{lp}"
-    else:
-        b.pop("remote_port", None)
-        b.pop("local_port", None)
     ak = (f.get("api_key", "") or "").strip()
     if ak:
         b["api_key"] = ak
     elif f.get("api_key_clear"):
         b.pop("api_key", None)
-    elif not b.get("api_key"):
-        # A config backend's first Save copies it into the store — its key is not in the
-        # (masked) form, so it comes from the live backend, or the copy loses auth.
-        live = _backend_api_key(oname, otype)
-        if live:
-            b["api_key"] = live
-    mctx = (f.get("model_context", "") or "").strip()
-    if mctx:
-        b["model_context"] = mctx               # `glob=tokens` lines; parsed on every read
-    else:
-        b.pop("model_context", None)
-    mprc = (f.get("model_pricing", "") or "").strip()
-    if mprc:
-        b["model_pricing"] = mprc               # `glob=in/out[/cr[/cw]]` lines; parsed on every read
-    else:
-        b.pop("model_pricing", None)
+    if "managed" in G:
+        host = mhost or host_txt
+        if host:
+            b["host"] = host
+        else:
+            b.pop("host", None)                    # blank = derive from the URL host/IP
+        # The command service's text is kept as typed (a script's whitespace is its
+        # own); only a blank one is "unset". Kept for an openai backend whatever its
+        # host, so a detach does not throw away a setup script someone wrote.
+        for sk in ("svc_setup", "svc_start"):
+            sv = f.get(sk, "") or ""
+            if new_type == "openai" and sv.strip():
+                b[sk] = sv
+            else:
+                b.pop(sk, None)
+        sh = (f.get("svc_health", "") or "").strip()
+        if new_type == "openai" and sh:
+            b["svc_health"] = sh
+        else:
+            b.pop("svc_health", None)               # blank = services.HEALTH_DEFAULT
+    if "comfy" in G:
+        cid = (f.get("comfy_input_dir", "") or "").strip().rstrip("/")
+        if cid:
+            b["comfy_input_dir"] = cid
+        else:
+            b.pop("comfy_input_dir", None)
+    if "managed" in G:
+        if mhost:
+            b["remote_port"] = rp if (rp is not None and not _e) else rp_typed
+            for dk, dv in _MANAGED_COMFY_DIRS.items():
+                if new_type == "comfyui" and not b.get(dk):
+                    b[dk] = dv
+            prof = services.profile_for(b)
+            if prof is not None and not problems:
+                problems += prof.validate(b)       # fixed texts — never the admin's own
+            if not problems:
+                try:
+                    lp = _assign_local_port(name, new_type,
+                                            (oname, otype) if orig else None)
+                except Exception as e:              # the range is exhausted
+                    problems.append(f"no local port for the tunnel: {e}")
+                else:
+                    b["local_port"] = lp
+                    b["url"] = url = f"http://127.0.0.1:{lp}"
+        else:
+            b.pop("remote_port", None)
+            b.pop("local_port", None)
+    if "llm" in G:
+        mctx = (f.get("model_context", "") or "").strip()
+        if mctx:
+            b["model_context"] = mctx               # 'glob=tokens' lines; parsed on every read
+        else:
+            b.pop("model_context", None)
+        mprc = (f.get("model_pricing", "") or "").strip()
+        if mprc:
+            b["model_pricing"] = mprc               # 'glob=in/out[/cr[/cw]]' lines; parsed on every read
+        else:
+            b.pop("model_pricing", None)
     # Model whitelist / blacklist (globs, subtract) and the extra-model list (exact ids,
-    # add), all applied to the discovered model set of EVERY backend type (a ComfyUI
-    # checkpoint list included) — deliberately read here and not in the cloud branch
-    # below, which strips the ComfyUI-only keys.
-    for mk in ("models_allow", "models_deny", "models_extra", "decision_models"):
-        mv = (f.get(mk, "") or "").strip()
-        if mv:
-            b[mk] = mv
-        else:
-            b.pop(mk, None)                     # blank = no filter (never an empty glob)
+    # add), applied to the discovered model set of EVERY backend type (a ComfyUI
+    # checkpoint list included).
+    # (Every group's reads sit in their own `if "<group>" in G` block with literal key
+    # tuples — test_backend_form_tabs derives each group's keys from this source.)
+    if "models" in G:
+        for mk in ("models_allow", "models_deny", "models_extra"):
+            mv = (f.get(mk, "") or "").strip()
+            if mv:
+                b[mk] = mv
+            else:
+                b.pop(mk, None)                 # blank = no filter (never an empty glob)
     # boolean flags: checkbox present → True, absent → drop the key (= False)
-    # (`prompt_cache` is no flag any more — cache breakpoints are kept automatically,
+    # ('prompt_cache' is no flag any more — cache breakpoints are kept automatically,
     # adapters.OpenAIAdapter.keeps_cache_control; a stored value is left alone, ignored.)
-    for flag in ("chat_only", "serverless_only", "local", "auto_restart"):
-        if f.get(flag):
-            b[flag] = True
-        else:
-            b.pop(flag, None)
-    # ComfyUI-only fields: validated for a ComfyUI backend only — for any other type they
-    # sit in a hidden pane the operator cannot see, and are dropped below anyway.
+    if "llm" in G:
+        for mk in ("decision_models",):
+            mv = (f.get(mk, "") or "").strip()
+            if mv:
+                b[mk] = mv
+            else:
+                b.pop(mk, None)
+        for flag in ("chat_only", "serverless_only", "local"):
+            if f.get(flag):
+                b[flag] = True
+            else:
+                b.pop(flag, None)
+    if "comfy" in G:
+        for flag in ("auto_restart",):
+            if f.get(flag):
+                b[flag] = True
+            else:
+                b.pop(flag, None)
+    legacy = len(G) == len(_FACET_GROUPS)       # every group: the full-form contract
     comfy = new_type == "comfyui"
-    for nkey in ("restart_cooldown_s", "stuck_after_s", "self_retries", "max_wait"):
-        v, v_err = _int_field(f.get(nkey), nkey.replace("_", " "), "the default")
-        if v_err and comfy:
-            problems.append(v_err)
-        if v:
-            b[nkey] = v
+    if "comfy" in G:
+        # ComfyUI-only fields: validated for a ComfyUI backend only — in the full-form
+        # contract they sat hidden for any other type, and are dropped below anyway.
+        for nkey in ("restart_cooldown_s", "stuck_after_s", "self_retries", "max_wait"):
+            v, v_err = _int_field(f.get(nkey), nkey.replace("_", " "), "the default")
+            if v_err and comfy:
+                problems.append(v_err)
+            if v:
+                b[nkey] = v
+            else:
+                b.pop(nkey, None)              # blank/0 = defaults (600 / 90 / no self-retry / 600)
+        # float — sub-second polling is legitimate
+        pi_val, pi_err = _float_field(f.get("poll_interval"), "poll interval s", "1 s")
+        if pi_err and comfy:
+            problems.append(pi_err)
+        if pi_val:
+            b["poll_interval"] = pi_val
         else:
-            b.pop(nkey, None)                  # blank/0 = defaults (600 / 90 / no self-retry / 600)
-    # float — sub-second polling is legitimate
-    pi_val, pi_err = _float_field(f.get("poll_interval"), "poll interval s", "1 s")
-    if pi_err and comfy:
-        problems.append(pi_err)
-    if pi_val:
-        b["poll_interval"] = pi_val
-    else:
-        b.pop("poll_interval", None)           # blank/0/garbage = the 1.0 s default
-    # A cloud backend (Meshy, Tripo): a cloud task API — bills per task, so `paid` is not
-    # the operator's choice (the form's box is disabled and therefore NOT submitted; it is
-    # forced here). Its max_wait/poll_interval arrive under cloud_* names because
-    # #comfyopts already renders those two names, and none of the ComfyUI-only keys apply.
-    if new_type in adapters.CLOUD_TYPES:
+            b.pop("poll_interval", None)       # blank/0/garbage = the 1.0 s default
+    # A cloud backend (Meshy, Tripo, …): a cloud task API — its max_wait/poll_interval
+    # arrive under cloud_* names (the full form also rendered the ComfyUI pair).
+    if "cloud" in G and new_type in adapters.CLOUD_TYPES:
         if new_type in adapters.BILLING_TYPES:
             b["paid"] = True                   # billed tasks; flat subscriptions are operator-chosen
         for src, dst, cast in (("cloud_max_wait", "max_wait", int),
@@ -3478,126 +3654,138 @@ async def backend_save(request: Request):
                 b[dst] = val
             else:
                 b.pop(dst, None)               # blank = the kind's own defaults
-        for k in ("comfy_input_dir", "auto_restart", "restart_cooldown_s",
-                  "stuck_after_s", "self_retries"):
-            b.pop(k, None)
-    if new_type == "arliai":
-        pixels, pixel_err = _int_field(f.get("max_image_pixels"), "max image pixels",
-                                      "3,000,000", minimum=1)
-        if pixel_err:
-            problems.append(pixel_err)
-        if pixels is not None:
-            b["max_image_pixels"] = pixels
+        if legacy:
+            # the full form's hidden ComfyUI fields never apply to a cloud kind; a facet
+            # form does not carry them, so a stored value is left alone there
+            for k in ("comfy_input_dir", "auto_restart", "restart_cooldown_s",
+                      "stuck_after_s", "self_retries"):
+                b.pop(k, None)
+    if "arliai" in G:
+        if new_type == "arliai":
+            pixels, pixel_err = _int_field(f.get("max_image_pixels"), "max image pixels",
+                                           "3,000,000", minimum=1)
+            if pixel_err:
+                problems.append(pixel_err)
+            if pixels is not None:
+                b["max_image_pixels"] = pixels
+            else:
+                b.pop("max_image_pixels", None)
+            b.pop("poll_interval", None)           # synchronous SDNext call, no task polling
         else:
             b.pop("max_image_pixels", None)
-        b.pop("poll_interval", None)           # synchronous SDNext call, no task polling
-    else:
-        b.pop("max_image_pixels", None)
-    # RunPod Serverless: paid by nature, its own timing fields (rp_* because #comfyopts
-    # spends max_wait/poll_interval), and a URL that must name an endpoint — discovery
-    # would otherwise go DOWN with a less helpful text.
-    if new_type == "runpod":
-        b["paid"] = True
-        volume = (f.get("volume") or "").strip()
-        b["volume"] = volume
-        refusal = _volume_field_refusal(volume)
-        if refusal:
-            problems.append(refusal)
-        if not volume:
+    # RunPod Serverless: paid by nature, its own timing fields (rp_*), and a URL that
+    # must name an endpoint — discovery would otherwise go DOWN with a less helpful text.
+    if "runpod" in G:
+        if new_type == "runpod":
+            b["paid"] = True
+            volume = (f.get("volume") or "").strip()
+            b["volume"] = volume
+            refusal = _volume_field_refusal(volume)
+            if refusal:
+                problems.append(refusal)
+            if not volume:
+                b.pop("volume", None)
+            if url and not adapters.runpod_endpoint_id(url):
+                problems.append("url must be https://api.runpod.ai/v2/<endpoint id>")
+            for src, dst, cast, blank in (("rp_max_wait", "max_wait", int, "600 s"),
+                                          ("rp_poll_interval", "poll_interval", float, "2 s"),
+                                          ("queue_max_s", "queue_max_s", int, "300 s"),
+                                          ("cost_per_hour", "cost_per_hour", float, "no estimate")):
+                fv, fv_err = _float_field(f.get(src), src.replace("rp_", "").replace("_", " "), blank)
+                if fv_err:
+                    problems.append(fv_err)
+                val = cast(fv or 0)
+                if val > 0:
+                    b[dst] = val
+                else:
+                    b.pop(dst, None)
+            if legacy:
+                for k in ("comfy_input_dir", "auto_restart", "restart_cooldown_s",
+                          "stuck_after_s"):
+                    b.pop(k, None)
+        else:
             b.pop("volume", None)
-        if url and not adapters.runpod_endpoint_id(url):
-            problems.append("url must be https://api.runpod.ai/v2/<endpoint id>")
-        for src, dst, cast, blank in (("rp_max_wait", "max_wait", int, "600 s"),
-                                      ("rp_poll_interval", "poll_interval", float, "2 s"),
-                                      ("queue_max_s", "queue_max_s", int, "300 s"),
-                                      ("cost_per_hour", "cost_per_hour", float, "no estimate")):
-            fv, fv_err = _float_field(f.get(src), src.replace("rp_", "").replace("_", " "), blank)
-            if fv_err:
-                problems.append(fv_err)
-            val = cast(fv or 0)
-            if val > 0:
-                b[dst] = val
-            else:
-                b.pop(dst, None)
-        for k in ("comfy_input_dir", "auto_restart", "restart_cooldown_s",
-                  "stuck_after_s"):
-            b.pop(k, None)
-    else:
-        b.pop("volume", None)
-        b.pop("queue_max_s", None)
-        b.pop("cost_per_hour", None)
+            b.pop("queue_max_s", None)
+            b.pop("cost_per_hour", None)
     # Anthropic: stored credential or client OAuth, plus the configured model list.
     # Client OAuth cannot discover models without a request's token.
-    if new_type == "anthropic":
-        auth_mode = f.get("auth_mode") or "subscription"
-        b["auth_mode"] = auth_mode if auth_mode in ("api_key", "passthrough") else "subscription"
-        models = [m.strip() for m in (f.get("models", "") or "").split(",") if m.strip()]
-        if models:
-            b["models"] = models
+    if "anthropic" in G:
+        if new_type == "anthropic":
+            auth_mode = f.get("auth_mode") or "subscription"
+            b["auth_mode"] = auth_mode if auth_mode in ("api_key", "passthrough") else "subscription"
+            models = [m.strip() for m in (f.get("models", "") or "").split(",") if m.strip()]
+            if models:
+                b["models"] = models
+            else:
+                b.pop("models", None)
+                if b["auth_mode"] == "passthrough":
+                    problems.append("models: client OAuth requires at least one configured model id")
         else:
+            b.pop("auth_mode", None)
             b.pop("models", None)
-            if b["auth_mode"] == "passthrough":
-                problems.append("models: client OAuth requires at least one configured model id")
-    else:
-        b.pop("auth_mode", None)
-        b.pop("models", None)
-    # ── power control (power.py): rendered for EVERY type, so read for every type ──
-    # Blank `power ssh` = no power control. The port and the script are kept on their
+    # ── power control (power.py), its own group ──
+    # Blank 'power ssh' = no power control. The port and the script are kept on their
     # own (a script typed before the host is known is not thrown away).
-    pssh = (f.get("power_ssh", "") or "").strip()
-    pport_typed = (f.get("power_ssh_port", "") or "").strip()
-    pscript = (f.get("power_script", "") or "").strip()
-    if pssh:
-        b["power_ssh"] = pssh
-        if not power.target_ok(pssh):
-            problems.append(f"power ssh: '{pssh}' is not user@host (plain letters, digits, "
-                            ". _ -; the user is required)")
-    else:
-        b.pop("power_ssh", None)
-    pport, pport_err = _int_field(pport_typed, "power ssh port", "22", minimum=1)
-    if not pport_err and pport is not None and pport > 65535:
-        pport_err = f"power ssh port: '{pport_typed}' is not a port (1–65535)"
-    if pport_err:
-        problems.append(pport_err)
-    if pport is not None and not pport_err and pport != 22:
-        b["power_ssh_port"] = pport
-    else:
-        b.pop("power_ssh_port", None)            # blank/22 = the default
-    if pscript:
-        b["power_script"] = pscript
-        if not power.script_ok(pscript):
-            problems.append(f"power script: '{pscript}' must be an absolute path without "
-                            "spaces, quotes or '..' (it goes into the authorized_keys line)")
-    else:
-        b.pop("power_script", None)
-    sd, sd_err = _parse_sampling_form(f)
-    if sd_err:
-        problems.append(sd_err)
+    if "power" in G:
+        pssh = (f.get("power_ssh", "") or "").strip()
+        pport_typed = (f.get("power_ssh_port", "") or "").strip()
+        pscript = (f.get("power_script", "") or "").strip()
+        if pssh:
+            b["power_ssh"] = pssh
+            if not power.target_ok(pssh):
+                problems.append(f"power ssh: '{pssh}' is not user@host (plain letters, digits, "
+                                ". _ -; the user is required)")
+        else:
+            b.pop("power_ssh", None)
+        pport, pport_err = _int_field(pport_typed, "power ssh port", "22", minimum=1)
+        if not pport_err and pport is not None and pport > 65535:
+            pport_err = f"power ssh port: '{pport_typed}' is not a port (1–65535)"
+        if pport_err:
+            problems.append(pport_err)
+        if pport is not None and not pport_err and pport != 22:
+            b["power_ssh_port"] = pport
+        else:
+            b.pop("power_ssh_port", None)            # blank/22 = the default
+        if pscript:
+            b["power_script"] = pscript
+            if not power.script_ok(pscript):
+                problems.append(f"power script: '{pscript}' must be an absolute path without "
+                                "spaces, quotes or '..' (it goes into the authorized_keys line)")
+        else:
+            b.pop("power_script", None)
+    sd, sd_err = ({}, "")
+    if "sampling" in G:
+        sd, sd_err = _parse_sampling_form(f)
+        if sd_err:
+            problems.append(sd_err)
     if problems:
-        return await _refuse_backend(problems[0], b, f, orig)
-    if sd:
-        b["sampling_defaults"] = sd
-    else:
-        b.pop("sampling_defaults", None)        # blank = forward the client body untouched
+        return await _refuse_backend(problems[0], b, f, orig, row_name, G)
+    if "sampling" in G:
+        if sd:
+            b["sampling_defaults"] = sd
+        else:
+            b.pop("sampling_defaults", None)        # blank = forward the client body untouched
     renamed = 0
-    row = None
+    dest = None if orig else row_name
     if orig and (oname != name or otype != new_type):
         # identity changed (rename / type change): the new identity is a NEW facet, so
         # it is put into the row the old one was in — membership is explicit (backends
         # v2 phase 4), a rename must not regroup the backend by its URL
-        row = store.backend_host_of(oname, otype)
+        dest = store.backend_host_of(oname, otype)
         store.delete_backend(oname, otype)      # the row stays (rows persist when empty)
         if oname != name:
             renamed = store.rename_backend_references(oname, name)   # re-point aliases
-    if row is not None and store.backend_host_of(name, new_type) is not None:
-        row = None                 # a taken identity is refused above; never raise here
-    store.upsert_backend(b, host_row=row)
+    if dest is not None and store.backend_host_of(name, new_type) is not None:
+        dest = None                # a taken identity is refused above; never raise here
+    store.upsert_backend(b, host_row=dest)
     _apply_backends()
     if renamed:
         _apply_chat_aliases()              # chat aliases changed → rebind the router
-    logger.info(f"ui: saved backend '{name}' ({b['type']} {url})"
+    logger.info(f"ui: saved backend '{name}' ({b['type']} {url or '(derived url)'})"
                 + (f" — re-pointed {renamed} alias(es) from '{oname}'" if renamed else ""))
-    return RedirectResponse("/ui/backends", status_code=303)
+    back = store.backend_host_of(name, new_type)
+    return RedirectResponse(_bk_href(back or "", f"f:{new_type}:{name}" if back else ""),
+                            status_code=303)
 
 
 def _managed_host_problems(mhost: str, name: str, btype: str, prev: tuple,
@@ -3650,9 +3838,11 @@ def _managed_host_problems(mhost: str, name: str, btype: str, prev: tuple,
     return out
 
 
-async def _refuse_backend(msg: str, b: dict, f: dict, orig: str) -> HTMLResponse:
-    """A refused backend Save: the Backends tab with the form as TYPED and the reason,
-    status 400. It used to be a bare error page whose "← Back" opened an empty form."""
+async def _refuse_backend(msg: str, b: dict, f: dict, orig: str, row_name: Optional[str] = None,
+                          groups: Optional[set] = None) -> HTMLResponse:
+    """A refused facet Save: the Backends tab with that facet's tab open, its form as
+    TYPED (carrying the same field groups) and the reason, status 400 — the rest of the
+    backend as stored. Without a backend to show (a POST naming none) the form alone."""
     shown = dict(b)
     cloud = b.get("type") in adapters.CLOUD_TYPES
     rp = b.get("type") == "runpod"
@@ -3669,10 +3859,19 @@ async def _refuse_backend(msg: str, b: dict, f: dict, orig: str) -> HTMLResponse
         typed = (f.get(src, "") or "").strip()
         if typed:
             shown[key] = typed                  # the bad value too — the reason names it
-    hosts = sorted({x.get("host_key") or x["host"] for x in _gateway_info().get("backends", [])
-                    if x.get("host")})                 # see _backends_view
-    form = _backend_form(shown, hosts, orig_id=orig, err=msg, raw=f)
-    return await _backends_view({"edit": orig} if orig else {"new": "1"}, detail=form, status=400)
+    typed_url = (f.get("url", "") or "").strip()
+    if typed_url and not _facet_managed(b):
+        shown["url"] = typed_url                # as typed (a derived-equal one shows blank)
+    row = store.get_backend_host(row_name) if row_name else None
+    shape = tuple(g for g in _FACET_GROUPS if g in (groups or set()) and g != "managed")
+    oname, otype = _parse_bid(orig) if orig else (b.get("name"), b.get("type", "openai"))
+    key = f"f:{otype}:{oname}"
+    form = _facet_form(shown, row or {"name": row_name or ""}, err=msg, raw=f,
+                       groups=shape or None, orig=orig or None)
+    if row is not None and any(_tab_key(x) == key for x in row.get("facets") or []):
+        return await _backends_view({"b": row["name"]}, status=400, sel=row["name"], tab=key,
+                                    forms={key: form})
+    return await _backends_view({}, detail=form, status=400)
 
 
 # What a delete clears, and what it deliberately does not — the wording the confirm
@@ -3727,6 +3926,8 @@ async def backend_del(request: Request):
     if not bid:
         return RedirectResponse("/ui/backends", status_code=303)
     name, typ = _parse_bid(bid)
+    row = _facet_row(bid)                       # where to come back to (its General tab)
+    back = _bk_href(row or "", "general" if row else "")
     found = store.backend_references(name) if store.is_active() else {}
     hits = sum(len(v) for v in found.values())
 
@@ -3742,7 +3943,7 @@ async def backend_del(request: Request):
                               "yourself if that matters.")
                 + '<div class="actions">'
                 + _btn("Delete and clean up", f"/ui/backends/delete?id={quote(bid)}&confirm=1", "danger")
-                + _btn("Cancel", "/ui/backends", "secondary") + "</div>")
+                + _btn("Cancel", back, "secondary") + "</div>")
         return HTMLResponse(_page(f"Delete {name}", body, "backends"))
 
     if hits:
@@ -3758,11 +3959,11 @@ async def backend_del(request: Request):
     logger.info(f"ui: deleted backend '{name}' ({typ})"
                 + (f" — cleared {hits} reference(s)" if hits else ""))
     if not hits:
-        return RedirectResponse("/ui/backends", status_code=303)
+        return RedirectResponse(back, status_code=303)
     body = (f"<h2>Backend <code>{_esc(name)}</code> deleted</h2>"
             + _refs_table(found, _REF_CLEARED, "Cleared")
             + _refs_table(found, _REF_KEPT, "Left alone — still naming a backend that is gone")
-            + f'<div class="actions">{_btn("← Backends", "/ui/backends", "secondary")}</div>')
+            + f'<div class="actions">{_btn("← Backends", back, "secondary")}</div>')
     return HTMLResponse(_page(f"Deleted {name}", body, "backends"))
 
 
@@ -3771,7 +3972,7 @@ async def backend_runpod_probe(request: Request):
     bid = (request.query_params.get("id", "") or "").strip()
     if _runpod_probe and bid:
         _runpod_probe(bid)
-    return RedirectResponse("/ui/backends", status_code=303)
+    return _facet_back(bid)
 
 
 async def backend_restart(request: Request):
@@ -3779,7 +3980,7 @@ async def backend_restart(request: Request):
     bid = (request.query_params.get("id", "") or "").strip()
     if _restart_comfy and bid:
         _restart_comfy(bid)
-    return RedirectResponse("/ui/backends", status_code=303)
+    return _facet_back(bid)
 
 
 async def backend_drain(request: Request):
@@ -3787,14 +3988,14 @@ async def backend_drain(request: Request):
     bid = (request.query_params.get("id", "") or "").strip()
     if _drain_backend and bid:
         _drain_backend(bid)
-    return RedirectResponse("/ui/backends", status_code=303)
+    return _facet_back(bid)
 
 
 async def backend_undrain(request: Request):
     bid = (request.query_params.get("id", "") or "").strip()
     if _cancel_drain and bid:
         _cancel_drain(bid)
-    return RedirectResponse("/ui/backends", status_code=303)
+    return _facet_back(bid)
 
 
 async def backend_enable(request: Request):
@@ -3802,16 +4003,14 @@ async def backend_enable(request: Request):
     bid = (request.query_params.get("id", "") or "").strip()
     if _set_backend_enabled and bid:
         _set_backend_enabled(bid, True)
-    return RedirectResponse("/ui/backends", status_code=303)
+    return _facet_back(bid)
 
 
 # ── Backend power control (power.py): the row's buttons and the form's key/pin ──
 
 def _power_msg(msg: str, bid: str = "") -> RedirectResponse:
-    """A power action's answer → the Backends tab (the form again for the form's own
-    actions, `bid` set), the text as `msg`."""
-    edit = f"edit={_q(bid)}&" if bid else ""
-    return RedirectResponse(f"/ui/backends?{edit}msg=" + _q(str(msg)[:600]), status_code=303)
+    """A power action's answer → back to the facet's backend and tab, the text as `msg`."""
+    return _facet_back(bid, str(msg))
 
 
 async def backend_power(request: Request):
@@ -3830,7 +4029,7 @@ async def backend_power(request: Request):
         except Exception as e:                          # noqa: BLE001 — say it, don't 500
             msg = f"power {do} failed: {type(e).__name__}: {e}"
     logger.info(f"ui: power {do!r} on {bid!r} → {msg}")
-    return _power_msg(msg)
+    return _power_msg(msg, bid)
 
 
 async def backend_power_key(request: Request):
@@ -13439,7 +13638,10 @@ def register(app) -> None:
     app.add_api_route("/ui/backends", backends_page, methods=["GET"])
     app.add_api_route("/ui/backends/save", backend_save, methods=["POST"])
     app.add_api_route("/ui/backends/scan", backend_scan, methods=["POST"])
-    app.add_api_route("/ui/backends/host-save", host_save, methods=["POST"])
+    app.add_api_route("/ui/backends/host-save2", backend_host_save2, methods=["POST"])
+    app.add_api_route("/ui/backends/host-new", backend_host_new, methods=["POST"])
+    app.add_api_route("/ui/backends/host-delete", backend_host_delete, methods=["POST"])
+    app.add_api_route("/ui/backends/facet-add", backend_facet_add, methods=["POST"])
     app.add_api_route("/ui/backends/delete", backend_del, methods=["POST"])
     app.add_api_route("/ui/backends/drain", backend_drain, methods=["POST"])
     app.add_api_route("/ui/backends/undrain", backend_undrain, methods=["POST"])

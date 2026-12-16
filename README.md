@@ -407,7 +407,7 @@ curl -s localhost:4000/v1/systemone -H "Authorization: Bearer $KEY" \
 ```
 
 A backend names its decision models in **`decision_models`** (globs, Backends tab →
-Models). They join the discovered set like any model — the allow-list, aliases, quotas,
+the backend's facet tab → *Models*). They join the discovered set like any model — the allow-list, aliases, quotas,
 failover and LLM Calls (with OpenRouter's `usage.cost`) all work as for chat — but they
 answer **`/v1/systemone` only**, and only they answer it: a decision model asked on a chat
 path, or a chat model on `/v1/systemone`, is `404` with the endpoint to use instead.
@@ -440,8 +440,8 @@ their prompts by. Without it a client assumes a default (Oh My Pi: 128k) and a
 33k prompt to a 32k model comes back as a `400 exceed_context_size_error`. Two
 sources, in this order:
 
-1. **`model_context`** on the backend (Backends tab → *Models* → *context windows*, or
-   config): one `model-glob=tokens` per line, first match wins.
+1. **`model_context`** on the backend (Backends tab → the facet's tab → *context
+   windows*, or config): one `model-glob=tokens` per line, first match wins.
    ```yaml
    model_context: |
      glm-*=32768
@@ -463,8 +463,8 @@ backend chip (`ctx 32k`), so "why does my client think 128k?" is answerable ther
 Every LLM model has a price per million tokens the gateway knows before a request is
 sent, from three sources in this order:
 
-1. **`model_pricing`** on the backend (Backends tab → *Models* → *prices per 1M tokens*,
-   or config): one `model-glob=input/output[/cache read[/cache write]]` per line, USD
+1. **`model_pricing`** on the backend (Backends tab → the facet's tab → *prices per 1M
+   tokens*, or config): one `model-glob=input/output[/cache read[/cache write]]` per line, USD
    per million tokens, first match wins. Use it for a vendor whose listing names no
    prices (OpenAI, Anthropic) or to correct a listing. A cache rate left out bills as
    input. A line that does not parse is refused on save.
@@ -520,8 +520,9 @@ billable duration is known).
 
 Backends tab → **Scan network** sweeps this host's own subnet(s) for servers the
 gateway can register — llama-swap / llama.cpp / vLLM / Ollama (`openai`) and
-ComfyUI (`comfyui`) — and lists each find with an **Add** link that opens the
-backend form pre-filled (name from reverse DNS, type, url; `local` ticked). A find
+ComfyUI (`comfyui`) — and lists each find with an **Add** link that opens **+ New** pre-filled (name from
+reverse DNS, address, type, its url; `local` ticked for an OpenAI-compatible find) —
+the first facet is created **disabled**; check it in its tab, then bring it online. A find
 already registered says *registered as `name`* instead. Nothing is ever added by
 itself, and nothing is scanned unless someone clicks.
 
@@ -921,9 +922,10 @@ storing the token in a backend.
 
 ### Backend setup
 
-In the console: **Backends → + Add backend**, type `anthropic`, url
-`https://api.anthropic.com` (no `/v1` — the gateway appends the path), the token in
-**api key**, auth mode `subscription`. Or in `config.yaml`:
+In the console: **Backends → + New**, first facet `anthropic` (the URL
+`https://api.anthropic.com` is derived — no `/v1`, the gateway appends the path), then
+in the facet's tab the token in **api key**, auth mode `subscription`, and **Bring
+online**. Or in `config.yaml`:
 
 ```yaml
 backends:
@@ -1684,7 +1686,8 @@ backends:
     # disconnect_grace: 30            # unreachability tolerated while polling
 ```
 
-Setup, once (the form's fields are the same: **Backends → + Add → type RunPod**):
+Setup, once (the facet's fields are the same: **Backends → + New** or a backend's **+** → RunPod;
+its url — the endpoint — must be typed, there is no default):
 
 1. **Network volume** (AI-Hub can create and fill it; see [RunPod volumes](#runpod-volumes))
    in a datacenter that has the GPU you want and CUDA 13 hosts
@@ -2011,10 +2014,10 @@ to at least the default TTL from the handover.
 
 ### Hosts & VRAM policy
 
-Backends group by the physical box (host) they belong to — shown in `/health` and the
-Backends tab's **Hosts · GPU policy** panel. A backend stays on the host it was created
-on; a new backend joins the host its `host` field (else the URL's host/IP) matches, and
-the per-host label and flags below are stored on the host.
+Backends group by the physical box (host) they belong to — each row of the Backends
+table is one, its services (facets) under it; shown in `/health` too. A facet stays in
+the backend it was created in, and the per-host label and flags below are stored on the
+backend (its **General** tab; the four flags appear there once it has a ComfyUI facet).
 Per host, four flags decide who may use its GPU and when ComfyUI's VRAM is freed.
 ComfyUI never releases its model cache by itself, so the gateway does:
 
@@ -2166,8 +2169,9 @@ For every attached backend the gateway then:
 2. **+ Managed host** — what to rent (GPU, vCPUs, …). The name is pre-filled
    (`thunder-1`, `thunder-2`, …) and is a label inside AI-Hub only.
 3. **Add a backend on the host's card** — *+ ComfyUI on this host* /
-   *+ OpenAI-compatible service on this host* open the backend form with the host
-   selected, the port and a name filled in.
+   *+ OpenAI-compatible service on this host* — in this version they open the host's
+   backend with a note: attaching a service from the console comes with the managed-host
+   tab (next release).
 4. **Start** — the card's checklist says what is still missing; Start stays disabled,
    naming the reason, until nothing is.
 
@@ -2219,8 +2223,8 @@ snapshots and deletes it — do not create one in the provider's console.
   inside AI-Hub only (you never enter it at the provider). `a-z`, `0-9` and `-`. It is
   the host's identity: its snapshots
   (`aihub-<name>-<stamp>`), its state record and its tunnel socket are named after it, so
-  it **cannot be renamed**. A name that is already a managed host, a key of the
-  *Hosts · GPU policy* table, or the host any backend derives today (from its `host`
+  it **cannot be renamed**. A name that is already a managed host, the name of a backend (a row of the
+  Backends table), or the host any backend derives today (from its `host`
   field or its URL — `http://gpu-a:8188` counts as host `gpu-a`) is refused, or two boxes
   would share one host policy.
 - **Provider** — today only *Thunder Compute*. Fixed once saved: the
@@ -2247,20 +2251,18 @@ spec list (Thunder's own, refreshed hourly), and when there is none (or it names
 option for that GPU configuration) a blank vcpus ends the Start in `off` with
 *cannot read Thunder's vCPU options for … — set vcpus explicitly or try again*, and no
 instance is created. Hosts saved with an explicit count (the old default was `8`) keep
-it — clear the field to switch to the included count. The host's label and GPU flags live in its row of
-*Hosts · GPU policy*, like any other box; the attached backends group under the host's
-name there. Managed hosts are console-only (store setting `managed_hosts`; the token is
+it — clear the field to switch to the included count. The host's label and GPU flags live on its backend (a row
+of the Backends table, badge *managed*), like any other box; the attached services are
+its facets. Managed hosts are console-only (store setting `managed_hosts`; the token is
 the provider's, see Prerequisites).
 
 ### Attaching backends
 
-From the host's card: **+ ComfyUI on this host** (shown while no ComfyUI is attached —
-one per host) or **+ OpenAI-compatible service on this host** open the new-backend form
-with the type set, the host selected, the remote port at the type's default and a free
-name (`<host>-comfy` / `<host>-llm`, then `-2`, `-3` …). Or, in any backend form
-(*Backends → Add/Edit*, General tab), choose the host in
-**managed host** (the free-text **host** field is for ordinary boxes: pick
-*(none / free text)* to use it). A **Service on the managed host** block appears:
+> **This release:** the new Backends console (table + tabs) does not attach services
+> yet — the managed-host tab follows. An attached service keeps its attachment when its
+> facet tab is saved. The fields below are what an attachment carries.
+
+An attachment (a `POST /ui/backends/save` naming **managed host**) carries:
 
 - **remote port** — the port the service listens on **inside the VM**, on
   `127.0.0.1`; required, unique per host. Pre-filled with the default of the type the
@@ -2852,7 +2854,7 @@ session cookie is marked `Secure`. Tabs:
 | Tab | What |
 |---|---|
 | **Dashboard** | live per-backend status (a down backend names its cause) + in-flight, a **backend faults · 24h** card, column and panel (see [Backend fault log](#backend-fault-log)), parked calls, media-job counts/recent, recent LLM calls |
-| **Backends** | add/edit/remove backends (LLM, ComfyUI, Meshy, Tripo), incl. the `paid` cost tier; the editor is split into **General** (name, type, url, host, cost tier, concurrency, credential — never shown again once stored: blank keeps it, *clear* removes it), **Models** (whitelist/blacklist, discovery filters, bare-id listing, context windows), **Behavior** (sampling defaults, self-retries) and one tab named after the type (**ComfyUI** / **Cloud task API** / **Anthropic**); the **Hosts · GPU policy** panel below the list edits the per-box VRAM flags (see [Hosts & VRAM policy](#hosts--vram-policy)); the **Managed hosts** section below the list adds a rented GPU machine (the setup guide — step 1 links to **Server → API Keys** for the provider token — then **+ Managed host**: name, **Provider**, what to rent) and carries one lifecycle card per host (a what-Start-needs checklist, Start/Stop, *+ ComfyUI / + OpenAI-compatible service on this host*, costs, service table with Restart / Re-run setup, model sync, log) — per-host things only: a line points to **Server → Models** for the LAN model source and the model-sync catalog; a backend attaches through the **managed host** select in its General tab (see [Managed hosts](#managed-hosts-thunder-compute-runpod-later)) |
+| **Backends** | one table of backends (boxes / accounts: name, address, a coloured dot per service — green ok, red down, grey off, amber draining/power/quarantine; hover for the facts). Click a row to open it on the right: **General** (name, address, label, backend-wide concurrency, discovery interval, whether its services may run at once, and — with a ComfyUI service — the GPU/VRAM flags, see [Hosts & VRAM policy](#hosts--vram-policy)) plus one tab per service (*facet*: its type's own form — url, derived from the address when left blank; credential, never shown again once stored: blank keeps it, *clear* removes it; cost tier, concurrency, model filters, context windows, prices, sampling defaults, the type's settings, power control — with its status line and Drain / Bring online / Restart / Probe above it). **+** adds a service (created disabled), **+ New** a backend; *Delete backend* once it has no services; the **Managed hosts** section below the list adds a rented GPU machine (the setup guide — step 1 links to **Server → API Keys** for the provider token — then **+ Managed host**: name, **Provider**, what to rent) and carries one lifecycle card per host (a what-Start-needs checklist, Start/Stop, *+ ComfyUI / + OpenAI-compatible service on this host*, costs, service table with Restart / Re-run setup, model sync, log) — per-host things only: a line points to **Server → Models** for the LAN model source and the model-sync catalog; attaching a service to a managed host follows with the managed-host tab (see [Managed hosts](#managed-hosts-thunder-compute-runpod-later)) |
 | **Input & Routing** | sub-tabs **Input** (what clients can call — chat aliases, generation models, endpoints), **LLM models**, **Image models**, **LoRAs** — all searchable |
 | **Aliases** | sub-tabs **Chat** and **Media** — the alias list on the left; with nothing picked the right column is the LIVE overview (chat: alias → backend · model · status + alias/model collisions; media: alias → backends, or pick a backend to see everything mapped onto it); pick an alias for its editor. Chat editor: per-alias `park_s`, reasoning/voice/sampling defaults, backends — plus that alias's live routes. Media editor: register a ComfyUI workflow, wire its node mapping, pin values (a cloud alias — Meshy, Tripo — needs no workflow: one schema-driven editor renders its endpoint + option defaults instead). Old `/ui/mapping?…` and `/ui/routing?sub=chat|gen` links redirect here. |
 | **Reasoning** | the normalized-thinking rule list (model glob × backend set → adapter) + test resolver |
@@ -2931,7 +2933,7 @@ The **Dashboard** shows a *backend faults · 24h* card, a per-backend column and
 listing every backend that failed in the last 24h (faults, outages, downtime incl. an
 outage still open, the last error). **Statistics → Backend faults** adds every message of
 the window, bundled: messages that differ only in ids and numbers are one line with a
-count, first and last time. Hosts appear under their label from the Hosts panel.
+count, first and last time. Hosts appear under their label (a backend's **General** tab).
 `/health` carries `faults_24h: {faults, outages, downtime_s}` per backend.
 
 ```yaml

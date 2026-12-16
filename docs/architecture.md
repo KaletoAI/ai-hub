@@ -1519,10 +1519,10 @@ config, then authoritative. `decrypt_secret` lets LEGACY plaintext pass through 
 rows keep working until re-saved); anything that must have been minted by the gateway
 itself — the /ui session cookie — decrypts with `strict=True`, or a hand-typed value
 is accepted as genuine. A BACKEND's api key is the opposite of a user key: never
-rendered back (`_backend_form` shows a blank password field + an `api_key_clear` box;
-blank keeps the stored key, and for a config backend being copied into the store
-`backend_save` takes it from the live backend via `_backend_api_key` — the summary only
-carries `api_key_set`; `test_backend_key_field.py`).
+rendered back (`_facet_form` shows a blank password field + an `api_key_clear` box;
+blank keeps the stored key — the summary only carries `api_key_set`; the old "copy a
+config backend into the store" path and its `_backend_api_key` callback went with
+backends v2 phase 5a; `test_backend_key_field.py`).
 
 **Backends v2 (`backends_v2`; phase 1 storage, phase 4 the row is the "backend").**
 Backends are stored as ONE row per physical host: `{name, address, group_key, facets:
@@ -1572,14 +1572,27 @@ is on, settings `hosts` stays as the rollback copy and every write of a row's
 label/flags (`set_host`, `set_backend_host_fields`, rename, row delete) re-syncs its
 entry, keyed by the row's `group_key` (else name), in the same transaction; without
 dual-write the migration removes it. `store.get_hosts()`/`set_host()` are a thin
-facade over the rows keyed by ROW NAME (only the old console's Hosts panel uses them —
-they go away with it); `set_host` on a name no row has creates an EMPTY row (the old
-panel could key a host nobody runs on). `set_managed_host` links/creates the row on
+facade over the rows keyed by ROW NAME (main's `hosts_meta` read and the host-delete
+clean-up still use them; the old console's Hosts panel that wrote them is gone since
+phase 5a); `set_host` on a name no row has creates an EMPTY row. `set_managed_host` links/creates the row on
 an upsert and clears `managed` on a delete — the row and its facets stay.
 `migrate_nanogpt` runs AFTER `init` (main's `load_config`, also on every hot reload),
 so it reads the store rows from `backends_v2` once migrated and renames the facet there
 and in the legacy table together. Discovery caches (`backend_models`/`backend_context`,
 keyed `type:name`) need no migration: facets keep name and type.
+**Derived facet URLs (phase 5).** `derive_facet_url(address, type)` (pure) gives a
+facet's default URL from its row's `address`: a vendor type → its fixed base
+(`VENDOR_URLS`: anthropic + the seven cloud kinds — it MIRRORS adapters'
+`CLOUD_MODULES[k].URL` because store may not import adapters; `test_backends_console`
+pins them equal), `comfyui` → `http://<address>:8188`, `openai` →
+`http://<address>:8080` only for an IP or a LAN name (`.lan`/`.local`/… or no dot — a
+public host has no guessable port/path), every other type (runpod, …) → "" (no
+default: the url must be typed). An address with a port uses it; one holding
+`/ ?#@` or a blank derives nothing. A facet stores `url: ""` when it is blank or equal
+to the derived one; `main.rebuild_backends` fills it on the FRESH per-rebuild dicts
+only (never written back — so an address change moves every derived URL with it), and
+never for a facet attached to a managed host (its url is the tunnel end hostctl
+derives). Every merged dict has a `url` key.
 
 ### `admin.py`
 
@@ -1680,11 +1693,11 @@ builder cannot drift; the structural fields (alias, task, endpoint, model, deliv
 formats, retries, the request-field table) stay the editor's and the
 vendor supplies only the hints. The backend form's `#cloudopts` block carries
 `cloud_max_wait`/`cloud_poll_interval` (named `cloud_*` because `#comfyopts` already
-spends `max_wait`/`poll_interval`, and one form may carry each name only once), and
-`_type_select` fills in the chosen kind's fixed URL when the field is blank or still
-holds ANOTHER cloud kind's fixed URL — switching meshy → tripo would otherwise store a
-Tripo backend pointing at api.meshy.ai, which surfaces only as an auth error at
-discovery; a URL the operator typed themselves is never overwritten.
+spends `max_wait`/`poll_interval`, and one form may carry each name only once). A
+cloud facet stores NO url since backends v2 phase 5a: its vendor's base is derived
+(`store.derive_facet_url`), and `backend_save` treats ANOTHER vendor's fixed base on a
+vendor facet as blank — a meshy key sent to api.tripo3d.ai surfaces only as an auth
+error at discovery; any other URL the operator typed is kept as an override.
 The Aliases sub-tab is derived
 when `?sub=` is absent (`?edit=`/`?new=` → media, else chat), so the dozens of
 existing action links keep working unchanged and still land in the right tab.
@@ -1745,21 +1758,19 @@ every tick), the FILTER hook because rows the morph brings in FRESH carry no
 `display` style and would ignore an active filter; the sort hook also `wire()`s
 every sortable table, since a table the morph INSERTS mid-session never went through
 the load-time binding and would otherwise ignore header clicks until a
-real reload. The BACKEND-FORM TAB hook (`_TABS_JS`, `window.gwBackendTab`) is there
-for the same reason: `_backend_form` is ONE form in four panes — General | Models |
-Behavior | &lt;type&gt; — of which only `display` is ever switched, because a pane
-rendered conditionally would drop its inputs from the POST and `backend_save` reads
-absent as CLEARED (switching tabs would wipe what the other tabs hold). The server
-always renders General, so the morph would reset the operator's tab every tick; the
-choice lives in `sessionStorage` plus a module variable (a browser refusing site data
-makes every read throw and a store-only version would look dead) and the hook
-re-applies it. `_TABS_JS` is emitted by `_page()` for EVERY view, not from the form's
-own markup, because the morph never INSERTS a `<script>`. Type-specific blocks keep
-their four historic ids (`#llmopts`/`#comfyopts`/`#cloudopts`/`#anthopts`, pinned by
-`test_cloud_editor.py`) and newer ones inside a shared pane declare
-`data-btype="<types>"` (token `cloud` = every cloud kind); `_type_select`'s handler
-drives both, renames the &lt;type&gt; tab and hides it for openai, and the hook then
-falls back to General when the tab that was open just disappeared.
+real reload. The BACKEND TAB hook (`_TABS_JS`, `window.gwBackendTab`) is there
+for the same reason: the open backend (backends v2 phase 5a, see *Backends console*
+below) is a tab bar — General + one tab per facet — whose panes are all rendered and
+only `display`-switched. The server renders ONE pane open, so the morph would reset the
+operator's tab every tick; the choice lives in `sessionStorage` plus a module variable
+(a browser refusing site data makes every read throw and a store-only version would
+look dead) and the hook re-applies it, falling back to General when the open tab just
+disappeared. A redirect's `?tab=` wins ONCE: the server marks `#btabs
+data-tab-init="<key>"` (only for a key the bar has), the script reads it at LOAD —
+never inside `apply()`, which every tick runs — stores it and strips `tab=` from the
+URL by `history.replaceState`, or the live re-fetch of `location.href` would force that
+tab back on every tick. `_TABS_JS` is emitted by `_page()` for EVERY view, not from the
+form's own markup, because the morph never INSERTS a `<script>`.
 `test_backend_form_tabs.py`. This replaced four `<meta http-equiv="refresh">` pages (Dashboard,
 Media Jobs, Job detail, Backends while draining) and both hand-rolled fragment
 pollers: `_PG_POLL_JS` + `/ui/playground/status/{job_id}` (the media playground's
@@ -1786,12 +1797,56 @@ control, hint=)` ties its `<label for>` to the control (its id, else `fld-<name>
 added — `_CTRL_TAG` finds the control with a regex that skips QUOTED attribute values
 whole: it used to stop at the first `>`, and the type select's inline handler holds
 `indexOf(…)>=0`, so the id landed INSIDE the handler and its `"` cut it short —
-switching the backend type silently toggled nothing, `test_backend_form_tabs`
-`test_label_id_never_lands_inside_a_handler`) and renders `hint` as its own row —
+switching the backend type silently toggled nothing — and, since one page now holds
+several forms posting the same names, `_scope_ids` prefixes each form's derived ids, or
+every label would point at the first form's input, `test_backend_form_tabs`
+`test_ids_are_unique_and_every_label_points_at_one`) and renders `hint` as its own row —
 never append a hint inside the control;
 colours come from the `:root` palette in `_CSS` (`var(--muted)` …), boxed pickers use
 `.box`; a sortable cell whose text is not the quantity carries `data-sv` (raw value),
 and `_SORT_JS`'s `num()` reads the console's units (`102 ms`, `1.2 s`, `5m`, `$`).
+**Backends console (backends v2 phase 5a).** Left: ONE table of backend ROWS
+(`_backends_table`: name + muted label | address | facets), rows keyed
+`data-k="brow-<row>"`, NO button or form in it — a row is selected by a plain GET link
+(`?b=<row>`) on the name that CSS stretches over the row (`a.rowlink::after`), the facet
+cell carrying the same link above the stretch so its tooltips stay reachable. Each
+facet is a coloured dot + short type label (`_facet_symbol`), its colour decided in ONE
+place, `facet_state(summary)` → `ok`|`bad`|`off`|`warn` + reason: transitional states
+first (draining, a power action running/starting, off/hung/held by the power control,
+executor stuck, quarantined), then off = not enabled, bad = enabled but not healthy;
+the tooltip holds the reason + `_facet_facts` (the old list's sub-line). Under the
+table: Managed hosts, RunPod volumes and the scan panel, unchanged; the old
+"Hosts · GPU policy" panel is gone. Right: the open backend (`_backend_detail`) — tab
+bar `#btabs` with General, one tab per facet (key `f:<type>:<name>`, caption = type
+label, plus the routing name when the row has two of that type or it differs from the
+row) and a `+` (`/ui/backends/facet-add`, POST) — each tab ITS OWN form inside a
+`data-live-skip` subtree, the status blocks (`_facet_status`: badges, routing, the
+drain/cancel/bring-online actions — respecting the power lock —, restart ComfyUI,
+RunPod probe, `_power_line`) and the facets table outside it and keyed. The page is
+live when the old list was (draining 4 s, scan 2 s, busy 3 s) AND while a backend is
+open (5 s); refused saves and the new-backend/managed-host editors are static. The
+General form posts `/ui/backends/host-save2` (`backend_host_save2`: rename via
+`store.rename_backend_host`, refused for a managed host's row; address, label,
+`max_concurrent`, `discovery_interval_s`, `parallel_facets` — absent = on; the four GPU
+flags only with a ComfyUI facet; blank number = unset). A facet form posts
+`/ui/backends/save` with hidden `orig`, `host_row` and `groups` — the FIELD GROUPS it
+renders (`_facet_groups`: core, models; llm + sampling for OpenAI-compatible and the
+dynamic-catalog accounts; comfy; cloud; arliai; runpod; anthropic; power when the facet
+has `power_ssh` or is a local ComfyUI; never `managed` in this phase). `backend_save`
+reads ONLY the posted groups (`_posted_groups`; none posted = every group, the legacy
+full-form contract) — a group it does not post keeps every stored value, its type
+clean-up included, because an absent field reads as CLEARED. The URL field shows ''
+with the derived default as grey placeholder (`store.derive_facet_url`) when the stored
+url is blank or equal to it; Save stores "" there and refuses a blank url where no
+default exists. "+ New" (`/ui/backends/host-new`: name, address, an optional first
+type) and `+` create a DISABLED facet (`_add_facet`) named the row, else
+`<row>-<type>`, then `-2`, … — unique per (name, type) and per (name, generation kind)
+(`_free_facet_name`); a vendor type on an empty address sets the vendor's host as
+address. "Delete backend" (`/ui/backends/host-delete`) only for a row without facets
+that is no managed host's (the button is disabled with the reason otherwise). Every
+facet action redirects back to `?b=<row>&tab=<key>`; a refused save answers 400 with
+its form as typed on its own tab (`data-tab-init`). Old `?edit=<type:name>` links open
+the facet's row on its tab.
 **Every console action is a POST** (`_POST_ACTIONS`; `register()` gives exactly those
 routes `methods=["POST"]`): a GET link fires on anything that makes a browser navigate
 (link preview, prefetch, a pasted URL). A GET to any POST-only /ui path (a bookmark, an
@@ -2002,7 +2057,9 @@ then `fingerprint`s every open port — `/v1/models` (openai; 401/403 = needs ke
 host+port against the configured list so a registered backend is named, not
 re-offered. `main.start_scan`/`scan_status` own the ONE task and the settings
 `scan_cidrs`/`scan_ports`; `admin._scan_panel` renders it live (`data-sk="scan"`),
-*Add* opens `_backend_form(prefill=…)`. Manual only, never writes the store.
+*Add* (`_scan_add_link`) opens "+ New" prefilled (name, address = the finding's host,
+type, its URL — stored on the facet only when it is not the derived one — and `local`
+for an OpenAI-compatible find). Manual only, never writes the store.
 
 ### `power.py` — backend power control
 
@@ -2952,10 +3009,10 @@ sync, the log ring); while startable, the `checklist` (✓ / ✗ / – optional;
 item with a `key` links to where it is set up — `_CHECK_LINKS`: token → Server → API
 Keys, lan → Server → Models) above the service table, two GET links `+ ComfyUI on this host` (no ComfyUI attached yet) /
 `+ OpenAI-compatible service on this host` → `/ui/backends?new=1&type=…&host=<_q>`,
-which `_host_prefill` turns into the new-backend prefill (host selected so the
-`data-mhost` fieldset renders visible and `url` readonly server-side, the profile's
-remote port, the first free `<host>-comfy`/`<host>-llm` over every backend name; an
-unknown host or type = the plain form); Start rendered `disabled` with the first
+which since backends v2 phase 5a opens that host's backend row with a note that a
+service on a managed host is added on its managed-host tab (next phase) — nothing is
+written, and no editor that could save a half-attached facet is offered (`_host_prefill`
+and the attach fields are gone; an unknown host = the plain table); Start rendered `disabled` with the first
 `start_blockers` item as title plus a `-startwhy` line — cosmetic, the handler and
 `start()` still refuse; foreign instances say "not managed by AI-Hub — billing $/h; if
 you created it by hand, delete it in the <NAME> console" (no button); Start hidden for
@@ -3004,16 +3061,17 @@ them from the url catalog the plan was handed), `outdated` from `_model_source_k
 (fetched once per Backends render in a worker thread, only when a view has a plan), `URL failed — LAN` from the view's
 `url_fallback`. The badge is the CURRENT source (where this plan would fetch the file),
 never its provenance: a present file LAN-synced before its URL entry existed reads
-`URL ✓`/`HF auto` — the manifest's `source` is shown nowhere. `_hosts_panel`
-lists EVERY managed host (also one without ComfyUI or without any backend), and
-`_dash_hosts` puts the long-run banner on the Dashboard. The backend form attaches: a
-`host_managed` select ("(none / free text)" + every store managed host) beside the
-free-text `host` input — ONE `host` stored; its inline `_MHOST_JS` shows the
-`data-mhost` fieldset (`_managed_fieldset`, rendered for EVERY backend, only `display`
-switched: `remote_port` pre-filled with the profile default, and for `openai` the
-`svc_setup`/`svc_start`/`svc_health` fields with the "no tokens here — plain text; the
-HF token belongs in Server → API Keys" and the "stdin-reading commands swallow the
-script" hints) and makes `url` readonly (never disabled). `backend_save` starts from the
+`URL ✓`/`HF auto` — the manifest's `source` is shown nowhere. EVERY managed host is a
+row of the Backends table (badge `managed`; `set_managed_host` links/creates its row —
+also one without ComfyUI or without any backend), and `_dash_hosts` puts the long-run
+banner on the Dashboard. Attaching a service is NOT in the phase-5a console (the
+managed-host tab is the next phase): a facet tab of an attached facet renders no
+attachment field and does not post the `managed` field group, so its Save keeps
+`host`/`local_port`/`remote_port`/`svc_*` and the tunnel url as stored (the url is shown
+readonly — never disabled); `+ facet` is refused on a managed host's row. The
+`managed` group of `backend_save` stays for a POST that names all groups (or none — the
+legacy full-form contract): one `host` stored (a `host_managed` select value, else the
+free-text `host`). `backend_save` starts from the
 old row, drops any legacy `thunder` key and, with a managed host, refuses (400, form as
 typed) an unknown host, a type without a profile, a config-defined identity (R-K3), a
 remote port missing/out of range/taken on that host, a second ComfyUI, a slug
@@ -3557,9 +3615,8 @@ maps the alias, and exposes the resolved model. Recurring concepts:
   keeps the legacy string `backend_host(b)` (explicit `host` field, else URL IP) — and
   a row whose `group_key` equals that string claims it, so a config LLM beside a store
   ComfyUI on one box stays shared (host-row CAPS stay store-only, `host_rows`). Shown
-  in `/health` (`hosts`) and the Backends tab's Hosts panel (summary `host` = row name;
-  `host_key` = the legacy string, offered as suggestions for a backend's `host` field
-  since that is what a NEW backend matches rows by). A backend attached to a managed
+  in `/health` (`hosts`) and the Backends table (summary `host` = row name; `host_key` =
+  the legacy string, what a NEW backend created by the legacy rule matches rows by). A backend attached to a managed
   host carries the host's NAME as `host` (the attachment — R-K2, hostctl, ports — reads
   that FIELD, never the row), and a new one joins the managed host's linked row by the
   legacy rule — never the `127.0.0.1` of their tunnel URLs, which would lump every
@@ -3604,8 +3661,9 @@ maps the alias, and exposes the resolved model. Recurring concepts:
   The after-job free (`_free_comfy_vram`, flag
   `comfy_free_after_job`, default on for shared hosts only — all four host flags and
   their defaults live in ONE table, `scheduler.HOST_FLAGS`, read by `main._host_flag`,
-  the console's host form/panel and `host_save`, and `host_save` derives "shared" from
-  the LIVE backend list, never from a hidden form field) survives for its one
+  the console's General tab and its save `backend_host_save2`, which derive "shared"
+  from the row's CURRENT facets, never from a hidden form field, and store a flag equal
+  to its default as absent) survives for its one
   remaining purpose — a shared box must free even when NO media job follows, or the
   next llama-swap load aborts — and skips when the waiter the scheduler will hand
   this backend next (`_designated_gen_waiter`, so `exclude`/force/LoRA eligibility
@@ -3990,11 +4048,24 @@ and the two reporting rules: a backend that never polled reports NO counts — d
 `(0, 0)` from its empty set blames the filter for an unreachable host — while the
 summary carries the globs themselves, because the editor pre-fills a config-defined
 backend from there and a field it omits comes back blank on the next Save);
-`test_backend_form_tabs.py` (the backend form's four tabs: a field lost or duplicated
-while re-sorting the panes is invisible in the HTML and silently CLEARS or overwrites
-its stored value on the next Save, and a pane without a button is unreachable in the
-browser without anything erroring. It derives the field list from `backend_save` by
-AST — so a field added there and forgotten in the form fails the test, not production).
+`test_backend_form_tabs.py` (the facet forms' field groups, for every facet type: a
+field rendered outside the groups its form posts is read by nobody (the edit dropped on
+Save), one read for a posted group but not rendered is CLEARED on every Save, one
+rendered twice saves whichever copy came last; a tab without a pane (or a pane without a
+tab) is unreachable, and a redirect's tab must win once and only once. It derives each
+group's keys from `backend_save` by AST — every group's reads sit in their own `if
+"<group>" in G` block — so a field added there and forgotten in the form fails the
+test, not production);
+`test_backends_console.py` (the backends v2 phase-5a console: the `facet_state` truth
+table, the table without buttons/forms, forms under `data-live-skip` on a live page,
+the General save — each field, blank = unset, rename, managed rename refused, GPU
+flags only with ComfyUI, defaults never round-tripped — every field group a facet
+form does not post keeping its stored values (one test per group, the managed
+attachment and power included), the derived URL (`VENDOR_URLS` = adapters' URLs, the
+derive table, blank/equal stored "", runtime fill never written back, an override kept,
+no default → refused), `+ facet` naming and disabled, Delete backend refused with
+facets/managed, a refused save 400 on its own tab as typed, and every new action
+POST-only and same-origin).
 `test_current_model.py` (llama-swap's `<backend>/current`: every wrong pick is a
 plausible answer — a chat call handed to the embedding model loaded beside it, a pick
 against a stale list or a "pick something" fallback that SWAPS a model in, a backend

@@ -329,15 +329,22 @@ class Console(unittest.TestCase):
         self.assertIn("needs api key", admin._scan_panel(st))
 
     def test_form_prefill(self):
-        html = admin._backend_form(None, [], prefill={"name": "gx10-40f5", "type": "comfyui",
-                                                      "url": "http://192.168.8.36:8188"})
+        # a finding's "Add" opens "+ New" prefilled (backends v2 phase 5a)
+        html = admin._new_backend_form({"name": "gx10-40f5", "type": "comfyui",
+                                        "address": "192.168.8.36",
+                                        "url": "http://192.168.8.36:8188"})
         self.assertIn('name="name" value="gx10-40f5"', html)
+        self.assertIn('name="address" value="192.168.8.36"', html)
         self.assertIn('value="http://192.168.8.36:8188"', html)
         self.assertIn('<option value="comfyui" selected>', html)
 
     def test_form_prefill_ticks_local_for_openai(self):
-        html = admin._backend_form(None, [], prefill={"name": "n", "type": "openai", "url": "http://h:8080"})
-        self.assertIn('name="local" value="1" checked', html)
+        html = admin._new_backend_form({"name": "n", "type": "openai", "address": "h",
+                                        "url": "http://h:8080", "local": "1"})
+        self.assertIn('name="local" value="1"', html)
+        link = admin._scan_add_link({"host": "h", "port": 8080, "type": "openai",
+                                     "url": "http://h:8080", "name": "n"})
+        self.assertIn("local=1", link)
 
     def test_server_tab_declares_the_two_text_settings(self):
         keys = {k: kind for k, kind, *_ in admin._SRV_RUNTIME}

@@ -193,8 +193,8 @@ class Console(unittest.TestCase):
         self.assertEqual((len(table), idx2[""]["m4"]), (2, 1))
 
     def test_backend_form_renders_the_rules(self):
-        html = admin._backend_form({"name": "oa", "type": "openai", "url": "http://x",
-                                    "model_pricing": "gpt-*=1.25/10"}, [])
+        html = admin._facet_form({"name": "oa", "type": "openai", "url": "http://x",
+                                  "model_pricing": "gpt-*=1.25/10"}, {"name": "oa", "address": ""})
         self.assertIn('name="model_pricing"', html)
         self.assertIn("gpt-*=1.25/10", html)
 

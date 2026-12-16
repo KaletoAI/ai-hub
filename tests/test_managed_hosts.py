@@ -546,7 +546,7 @@ class UnknownProvider(_StoreCase):
         import admin
         views = admin._host_views()
         self.assertIn("unknown provider", admin._managed_hosts_section(views))
-        self.assertIn("pod", admin._hosts_panel([], "", views))
+        self.assertIn('data-k="brow-pod"', admin._backends_table(store.list_backend_hosts(), {}, ""))
 
 
     def test_running_host_whose_entry_turns_unreadable_keeps_its_controller(self):

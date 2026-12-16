@@ -59,7 +59,8 @@ class VeniceBackend(_Fixture):
             "cloud_max_wait": "120", "cloud_poll_interval": "0.5"})
         self.assertEqual(response.status_code, 303, response.text)
         saved = store.get_backend("venice", "venice")
-        self.assertEqual(saved["url"], venice.URL)
+        self.assertEqual(saved["url"], "")              # derived at runtime (phase 5a)
+        self.assertEqual(store.derive_facet_url("", "venice"), venice.URL)
         self.assertTrue(saved["paid"])
         self.assertTrue(saved["chat_only"])
         self.assertEqual(saved["sampling_defaults"]["temperature"], 0.7)
@@ -394,11 +395,22 @@ console.log(JSON.stringify(result));
         self.assertIn("[I]", rendered.options["cloud-only"])
         self.assertIn("[mixed]", rendered.options["same-name-mixed"])
 
+    def _backend_texts(self) -> str:
+        """The visible text of every live account's facet tab (backends v2 phase 5a: the
+        status line there carries the billing summary; the table only a tooltip)."""
+        out = []
+        for b in self.llm:
+            if store.get_backend(b["name"], b["type"]) is None:
+                store.upsert_backend({"name": b["name"], "type": b["type"], "url": ""})
+            page = self.c.get(f"/ui/backends?b={b['name']}&tab=f:{b['type']}:{b['name']}")
+            self.assertEqual(page.status_code, 200)
+            out += BillingHTML(page.text).text
+        return " ".join(out)
+
     def test_balances_are_available_units_not_initial_allowance_or_unknown_zero(self):
         self.llm[0]["billing"].update(
             balances={"BUNDLED_CREDITS": 0.8652965, "USD": 5, "DIEM": 0})
-        rendered = BillingHTML(self.c.get("/ui/backends").text)
-        text = " ".join(rendered.text)
+        text = self._backend_texts()
         self.assertIn("86.52965 credits", text)
         self.assertIn("cash USD 5", text)
         self.assertIn("DIEM 0", text)
@@ -418,7 +430,7 @@ console.log(JSON.stringify(result));
         self.assertNotIn("[I]", second.options["included-only"])
         self.assertIn("API billing unknown", second.context["cpbilling"])
         self.llm[:] = [self.llm[1]]
-        text = " ".join(BillingHTML(self.c.get("/ui/backends").text).text)
+        text = self._backend_texts()
         self.assertIn("bundled credits unavailable", text)
         self.assertIn("cash USD unavailable", text)
         self.assertIn("DIEM unavailable", text)
