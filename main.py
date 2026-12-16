@@ -117,6 +117,46 @@ def _normalize_nanogpt_config(cfg: dict) -> None:
                 cand["nanogpt"] = block
                 cand["backend"] = names.get(cand.get("backend"), cand.get("backend"))
 
+def _import_config_backends(rows: list) -> list:
+    """config.yaml `backends:` → the console store, ONCE per backend id; returns the
+    entries the runtime must still take from config (none once the store has them).
+
+    The store is the only source of backends: `store.import_config_backends` writes
+    every id it has never handled (legacy row grouping, `api_key` encrypted) and
+    remembers it, so a backend deleted in the console stays deleted and one added to
+    config.yaml later is imported once. Before the store is up (the import-time load,
+    which only seeds `backends` until the lifespan's load) — or should the import fail —
+    the entries stay config backends exactly as before, so nothing is ever dropped. An
+    entry the store cannot hold (no name, not JSON) is logged and stays a config backend
+    too."""
+    if not store.is_active() or not rows:
+        return rows
+    good, bad = [], []
+    for b in rows:
+        try:
+            if not isinstance(b, dict) or not isinstance(b.get("name"), str) or not b["name"]:
+                raise ValueError("needs a name")
+            json.dumps(b)
+            good.append(b)
+        except (TypeError, ValueError) as e:
+            bad.append(b)
+            logger.error(f"config.yaml backend {b.get('name') if isinstance(b, dict) else b!r} "
+                         f"not imported into the console store: {e}")
+    try:
+        written = store.import_config_backends(good)
+    except Exception as e:
+        logger.error(f"config.yaml backends: import into the console store failed "
+                     f"({type(e).__name__}: {e}) — using them from config.yaml this time")
+        return rows
+    for bid in written:
+        logger.info(f"config.yaml backend [{bid}] imported into the console store "
+                    "(/ui → Backends) — edit it there from now on")
+    if not bad:
+        logger.warning(f"config.yaml backends are no longer read — {len(rows)} are in the "
+                       "console store; remove the section")
+    return bad
+
+
 def load_config() -> None:
     """Read config.yaml and (re)bind module-level config values."""
     global config, config_backends, config_virtual_models, virtual_models
@@ -125,9 +165,20 @@ def load_config() -> None:
     global image_models, jobs_cfg
     with open(CONFIG_PATH) as f:
         loaded = yaml.safe_load(f)
+    if loaded is None:
+        loaded = {}
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{CONFIG_PATH}: expected a mapping at the top level")
+    if loaded.get("backends") is None:
+        loaded["backends"] = []          # optional: backends live in the console store
+    if not isinstance(loaded["backends"], list):
+        raise ValueError(f"{CONFIG_PATH}: `backends` must be a list")
     _normalize_nanogpt_config(loaded)
     config = loaded
-    config_backends = sorted(config["backends"], key=lambda b: b.get("priority", 100))
+    # Backends come from the console store; config.yaml's section is imported into it
+    # once (_import_config_backends) and is empty here from then on.
+    config_backends = sorted(_import_config_backends(config["backends"]),
+                             key=lambda b: b.get("priority", 100))
     # Chat aliases: config is the base, UI-managed store entries merge over it (see
     # rebuild_virtual_models). `virtual_models` is the effective dict the router reads.
     config_virtual_models = config.get("virtual_models", {})
@@ -170,7 +221,7 @@ def log_config_summary() -> None:
 
 # Initial load — populates module globals
 config: dict
-config_backends: list[dict]                                    # backends from config.yaml
+config_backends: list[dict]                                    # config.yaml backends NOT in the store (empty once imported)
 backends: list[dict]                                           # effective = config + store (UI-added)
 config_virtual_models: dict                                    # chat aliases from config.yaml
 virtual_models: dict                                           # effective = config + store (UI-managed)
@@ -1416,7 +1467,8 @@ async def lifespan(app: FastAPI):
     # Brought up BEFORE discovery so UI-added (store) backends are merged in and
     # discovered too.
     store.init(jobs_cfg.get("store_path", "store.db"))
-    load_config()                     # migrate old NanoGPT identities before seeding aliases
+    load_config()                     # migrate old NanoGPT identities before seeding aliases;
+                                      # imports config.yaml backends into the store (once)
     _jobs_startup_cfg = dict(jobs_cfg)
     store.bootstrap(image_models)
     for _alias, _cands in store.list_aliases().items():
@@ -6666,7 +6718,6 @@ def scan_status() -> dict:
 
 def gateway_info() -> dict:
     """Snapshot the UI's Backends/Input/Server tabs read from."""
-    config_ids = {backend_id(b) for b in config_backends}
     return {
         "backends": [{
             "name": b["name"], "type": b.get("type", "openai"),
@@ -6708,7 +6759,7 @@ def gateway_info() -> dict:
             "host": backend_hosts.get(backend_id(b), ""),
             "host_key": backend_host(b),
             "host_explicit": bool((b.get("host") or "").strip()),
-            "source": "config" if backend_id(b) in config_ids else "ui",
+            "source": "ui",          # backends come from the console store only
             # power control fields — the editor falls back to this summary for a config
             # backend, and a field it omits would be saved back blank (= cleared)
             **{k: b.get(k) for k in ("power_ssh", "power_ssh_port", "power_script")

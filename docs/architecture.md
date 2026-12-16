@@ -26,7 +26,8 @@ bridge. Module-level globals are the entire app state: config-bound
 (`backends`, `virtual_models`), discovery-bound (`backend_models`,
 `backend_pricing`, `backend_loras`, `backend_healthy`), live (`backend_inflight`,
 `_gen_tasks`, `users`/`_users_by_key`), and `backend_adapters`. `load_config()`
-rebinds config globals, `refresh_backend()` populates discovery ones, and
+rebinds config globals (its `backends:` section only via the one-time store import,
+see `store.import_config_backends`), `refresh_backend()` populates discovery ones, and
 `build_backend_adapters()` (re)binds one adapter per backend — keeping the INSTANCE
 of a backend whose settings did not change and handing a changed one's runtime state
 to its replacement (`adapter.adopt_state`: ComfyUI's restart cooldown, the running
@@ -83,9 +84,9 @@ id, an older one ignores it, and ours is the running one), pending → `/queue
 CANCELLED; a history entry carrying `execution_interrupted` (someone stopped it on the
 box) raises `ComfyPromptInterrupted`, which `_run_job` ends the job on — no failover,
 no execution fault. `test_gen_cancel.py`. Both
-fields are edited in the Backends tab: a store backend replaces a same-named config
-entry WHOLESALE (`rebuild_backends`), so config.yaml cannot supply them for a
-UI-managed backend. `TimeoutError` sits in `_GEN_FAILOVER_ERRORS` so it fails over,
+fields are edited in the Backends tab: backends come from the store only (a
+config.yaml `backends:` section is imported once, `_import_config_backends`), so
+config.yaml cannot supply them. `TimeoutError` sits in `_GEN_FAILOVER_ERRORS` so it fails over,
 but `_fault_label`/`_gen_exhausted_msg` keep it NAMED apart from a real connection
 fault and from an httpx transport timeout — reporting a `max_wait` expiry as
 "unreachable (connection)" sends you diagnosing the network instead of the
@@ -1594,6 +1595,31 @@ only (never written back — so an address change moves every derived URL with i
 never for a facet attached to a managed host (its url is the tunnel end hostctl
 derives). Every merged dict has a `url` key.
 
+**config.yaml backends → store, once (`import_config_backends`).** The store is the
+ONLY source of backends. `main.load_config` (after `_normalize_nanogpt_config`, so a
+legacy `nanogpt_media` entry arrives under its migrated identity) hands the section to
+`main._import_config_backends` → `store.import_config_backends`: one `BEGIN IMMEDIATE`
+transaction writes every id (`type:name`) not in the settings list
+`config_backends_imported` (hidden from `get_settings`) and not already a facet — by
+the legacy grouping rule (`_upsert_backend_in`, `upsert_backend` without `host_row`),
+`api_key` encrypted like any facet — and records each id, also one the store already
+had (the store copy wins and is never overwritten, as in the old merge). A recorded id
+is never imported again: a backend deleted in the console stays deleted on the next
+start or hot reload, a config edit of an imported entry is ignored, and an entry ADDED
+later is a new id → imported once (INFO line per import). Every load that still finds
+a non-empty section logs ONE warning "config.yaml backends are no longer read — N are
+in the console store; remove the section". `main.config_backends` is then EMPTY; it
+keeps an entry only when the store is not active (the import-time `load_config` —
+the lifespan's `store.init` → `load_config` → `rebuild_backends` imports before the
+first discovery; a real process always has the store, its `init` failing stops the
+boot), when the whole import raised (logged; every entry stays a config backend this
+time, retried next load), or for an entry the store cannot hold (no name, not JSON —
+logged per entry, no warning) — so nothing is ever dropped. `rebuild_backends`' merge of
+`config_backends` is unchanged (the tests assign it directly). `backends:` is
+optional: missing or null reads as `[]`; a non-list refuses the load (a hot reload
+keeps the previous config). `gateway_info`'s per-backend `source` is always `"ui"`.
+`test_config_backend_import.py`.
+
 ### `admin.py`
 
 The `/ui` console (mounted via `admin.register(app)` +
@@ -2662,9 +2688,12 @@ service list; one whose entry is gone is retired only when `off`, idle and witho
 pending snapshot — kept with a warning otherwise; an unknown provider or a
 constructor that raises is booked in `_host_errors` — token redacted — and shown
 "not driven", never aborting the rebuild; a provider change is never applied).
-Attached = STORE backends with `host == name`; a `config.yaml` backend naming a
-managed host is NOT attached (R-K3: its store copy would override the config
-wholesale) — warned once and listed `not_attachable` on the card. `_attach_fields`
+Attached = STORE backends with `host == name`; a CONFIG backend (`config_backends`)
+naming a managed host is NOT attached (R-K3: its store copy would override the config
+wholesale) — warned once and listed `not_attachable` on the card. Since config.yaml
+backends are imported into the store once, `config_backends` is empty in a real
+process except for an entry the import could not take (see store.py), so this is
+the fallback path only. `_attach_fields`
 sets `remote_port` (profile default when unset), `local_port` and `url =
 http://127.0.0.1:<local_port>` on the live dict and the store row (only on change).
 `assign_local_port(name, type, prev=None)`: the row's port while valid and not held,
@@ -3611,7 +3640,8 @@ maps the alias, and exposes the resolved model. Recurring concepts:
   `rebuild_backends` sets `backend_hosts[bid]` = the row name and `host_backends` =
   row → [bid], so "shared" (`_shared_host`: an LLM and a ComfyUI in one row) follows
   membership, never URLs — two facets on one IP in DIFFERENT rows are not shared, an
-  LLM and a ComfyUI in one row are whatever their URLs. A config-only backend (no row)
+  LLM and a ComfyUI in one row are whatever their URLs. A config-only backend (no row —
+  since the one-time config.yaml import only an entry the import could not take)
   keeps the legacy string `backend_host(b)` (explicit `host` field, else URL IP) — and
   a row whose `group_key` equals that string claims it, so a config LLM beside a store
   ComfyUI on one box stays shared (host-row CAPS stay store-only, `host_rows`). Shown
@@ -3866,6 +3896,15 @@ Every test file also says this in its own docstring; this is the overview.
   backend claimed by its group_key's row, consistent maps after a move/row delete,
   the managed attachment still by the facet's `host` field, R-W6 over rows, and the
   console rename keeping the row.
+- `test_config_backend_import.py`: config.yaml `backends:` → store once — the three
+  install shapes (config only / both, store copy kept / store only with the section
+  missing, empty or null), hot-reload idempotence (byte-equal rows, also through
+  `reload_config`), deleted-in-console stays deleted (also across a restart), a
+  console edit not overwritten, a later-added entry imported once with its log line,
+  the "no longer read" warning per load, `api_key` encrypted at rest, NanoGPT legacy
+  types renamed BEFORE the import, a non-JSON entry / failing import kept from config,
+  the import marker hidden from `get_settings`, and `config_backends` assigned
+  directly still merging.
 - `test_arliai.py`: checkpoint pins, client/default precedence, exact pixel boundary,
   real PNG delivery, malformed results and final uncertain SDNext submits.
 - `test_arliai_console.py`: account-specific checkpoint saves, invalid saves preserving

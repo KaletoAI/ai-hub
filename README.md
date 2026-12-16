@@ -95,7 +95,7 @@ git clone https://github.com/KaletoAI/ai-hub.git
 cd ai-hub
 python3 -m venv venv && venv/bin/pip install -r requirements.txt
 cp config.example.yaml config.yaml
-$EDITOR config.yaml                    # set backends + api_key
+$EDITOR config.yaml                    # set api_key (backends: /ui → Backends)
 venv/bin/uvicorn main:app --host 0.0.0.0 --port 4000   # add --reload for dev
 ```
 
@@ -114,11 +114,16 @@ you set. Open `http://<host>:4000/ui` for the management console.
 `stats.enabled` and the jobs/stats DB paths.
 
 **Config vs. store.** `config.yaml` is the bootstrap source. Once the console is
-used, most state (backends, chat aliases, generation aliases + mappings, users,
-server settings) lives in a writable SQLite **store** (`store.db`) which then
-becomes the source of truth. The store is seeded once from config and merged
-over it; you can run almost entirely from config or almost entirely from the
-console — both work.
+used, most state (chat aliases, generation aliases + mappings, users, server
+settings) lives in a writable SQLite **store** (`store.db`) which then becomes the
+source of truth. The store is seeded once from config and merged over it.
+**Backends** are the exception: they are managed in the console only (`/ui` →
+**Backends**). A `backends:` section in `config.yaml` is optional and imported into
+the store **once** on startup (or hot reload) — each backend not yet there, its
+`api_key` encrypted; a backend added to the section later is imported once too, and
+one you delete in the console stays deleted. After that the section is not read (a
+warning says so on every load) — remove it. The `backends:` YAML snippets in this
+README show a backend's fields as stored; enter them in the backend editor.
 
 ```yaml
 api_key: "sk-change-me"                # master/admin key (see Authentication)
@@ -127,17 +132,7 @@ log_per_call: true                     # one log line per forwarded request
 model_prefix: true                     # list models as <backend>/<model>
 # max_concurrent: 1                    # global default in-flight cap per backend
 
-backends:
-  - name: local-gpu
-    url: http://192.168.1.10:8080      # llama-swap / llama.cpp / vLLM / …
-    max_concurrent: 1                  # single-slot llama.cpp → one at a time
-    # local: true                      # ALSO list its models bare (see below)
-  - name: together                     # cloud fallback (OpenAI-compatible)
-    url: https://api.together.xyz
-    paid: true                         # only used when no unpaid backend is free
-    api_key: "tgp_v1_…"                # sent as Bearer to this backend
-    chat_only: true                    # drop non-chat models at discovery
-    serverless_only: true              # drop dedicated-endpoint-only models
+# Backends (here: `local-gpu`, `together`) are added in /ui → Backends.
 
 virtual_models:                        # chat aliases
   "translator": "Aya-Expanse-8B"       # same model on every backend
@@ -555,7 +550,7 @@ The editors show one input per common sampler — `temperature`, `top_p`, `top_k
 `stop`, `logit_bias`, …). A decimal comma is accepted; a key that has its own
 input is rejected in the JSON box, so a value can never be set twice.
 
-Stored shape (this is also the `config.yaml` form on a backend):
+Stored shape (the form a one-time `config.yaml` import also takes):
 
 ```yaml
 # Backend "Infermatic"
@@ -925,7 +920,8 @@ storing the token in a backend.
 In the console: **Backends → + New**, first facet `anthropic` (the URL
 `https://api.anthropic.com` is derived — no `/v1`, the gateway appends the path), then
 in the facet's tab the token in **api key**, auth mode `subscription`, and **Bring
-online**. Or in `config.yaml`:
+online**. Stored shape (a `config.yaml` section in this form is imported once — see
+[Configuration](#configuration)):
 
 ```yaml
 backends:
@@ -1017,9 +1013,9 @@ its result shows up in `/history`, polled every `poll_interval` (default 1 s). O
 expiry the gateway sends `/interrupt` (freeing the GPU) and fails the attempt over to
 the next candidate, so the cap is spent **per candidate backend** — with two
 candidates a client can wait twice that long. Raise it for slow workflows (video,
-mesh, rigging). Both fields are editable in the **Backends** tab; note that a backend
-managed there overrides a same-named `config.yaml` entry *wholesale*, so for
-store-managed backends the tab is the only place that takes effect.
+mesh, rigging). Both fields are editable in the **Backends** tab — the only place
+backends are edited (a `config.yaml` `backends:` section is imported once, then not
+read).
 
 **Executor watchdog.** ComfyUI's HTTP server keeps answering even when its
 prompt executor has died (e.g. after a CUDA fault) — prompts then pile up in
@@ -2299,9 +2295,9 @@ Refused on Save (`400`, the form as typed): a type that cannot run on a managed 
 another service of the host already uses, a **second ComfyUI** on one host, a command
 service whose file-name slug (the name reduced to `[a-z0-9-]`) another command service
 of the host already uses, a missing start command, a health path with odd characters.
-A **`config.yaml` backend** naming a managed host is **not attached** — its card says
-*not attachable (config-defined backend — create it in the console)*; the tunnel
-fields only exist on console-made backends.
+A backend from a `config.yaml` `backends:` section is imported into the console
+store once (see [Configuration](#configuration)) and from then on attaches like any
+console backend.
 
 **Detaching**: set the backend's host back to *(none / free text)* and type its real URL
 (the old tunnel URL is refused — nothing would forward it any more), or move it to

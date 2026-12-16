@@ -30,7 +30,7 @@ with tunnels, service setup and a model sync) and a server-rendered `/ui` consol
 
 ```bash
 python3 -m venv venv && venv/bin/pip install -r requirements.txt
-cp config.example.yaml config.yaml          # then edit backends + api_key
+cp config.example.yaml config.yaml          # then edit api_key; backends: /ui → Backends
 venv/bin/uvicorn main:app --host 0.0.0.0 --port 4000   # add --reload for dev
 ```
 

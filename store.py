@@ -614,32 +614,78 @@ def upsert_backend(backend: dict, host_row: Optional[str] = None) -> None:
     row — which the old console and hostctl-driven saves rely on. `host_row` for an
     existing facet must name its current row (ValueError otherwise). No row is ever
     deleted here."""
+    with _wconn() as c:
+        _upsert_backend_in(c, backend, host_row)
+
+
+def _upsert_backend_in(c, backend: dict, host_row: Optional[str] = None) -> None:
+    """upsert_backend's body inside the caller's write transaction `c`."""
     key = (backend["name"], backend.get("type", "openai"))
     fac = _enc_facet(backend)
     gkey = backend_group_key(backend)
-    with _wconn() as c:
-        rows = _v2_rows(c)
-        cur = next((r for r in rows if any(_facet_key(f) == key for f in r["facets"])), None)
-        if cur is not None:
-            if host_row is not None and host_row != cur["name"]:
-                raise ValueError(f"backend {key[1]}:{key[0]} is in host {cur['name']!r}, "
-                                 f"not {host_row!r} — move_facet moves it")
-            cur["facets"] = [fac if _facet_key(f) == key else f for f in cur["facets"]]
-            _v2_put(c, cur)
+    rows = _v2_rows(c)
+    cur = next((r for r in rows if any(_facet_key(f) == key for f in r["facets"])), None)
+    if cur is not None:
+        if host_row is not None and host_row != cur["name"]:
+            raise ValueError(f"backend {key[1]}:{key[0]} is in host {cur['name']!r}, "
+                             f"not {host_row!r} — move_facet moves it")
+        cur["facets"] = [fac if _facet_key(f) == key else f for f in cur["facets"]]
+        _v2_put(c, cur)
+    else:
+        if host_row is not None:
+            dest = next((r for r in rows if r["name"] == host_row), None)
+            if dest is None:
+                raise ValueError(f"no backend host named {host_row!r}")
         else:
-            if host_row is not None:
-                dest = next((r for r in rows if r["name"] == host_row), None)
-                if dest is None:
-                    raise ValueError(f"no backend host named {host_row!r}")
-            else:
-                dest = _legacy_dest(rows, gkey)
-            if dest is not None:
-                dest["facets"].append(fac)
-                _v2_put(c, dest)
-            else:
-                _v2_put(c, _new_host_row(gkey, [fac], {r["name"] for r in rows}))
-        if _DUAL_WRITE_LEGACY:
-            _legacy_put(c, fac)
+            dest = _legacy_dest(rows, gkey)
+        if dest is not None:
+            dest["facets"].append(fac)
+            _v2_put(c, dest)
+        else:
+            _v2_put(c, _new_host_row(gkey, [fac], {r["name"] for r in rows}))
+    if _DUAL_WRITE_LEGACY:
+        _legacy_put(c, fac)
+
+
+# config.yaml `backends:` → store, once per backend id (`type:name`). The ids already
+# handled are remembered here, so a backend the operator deletes in the console stays
+# deleted although config.yaml still lists it, and one ADDED to config.yaml later is
+# imported once as well.
+_CFG_IMPORT_KEY = "config_backends_imported"
+
+
+def import_config_backends(backends) -> list:
+    """Write each config.yaml backend whose id (`type:name`) was never handled before
+    into the store — ONE transaction, the legacy grouping rule (upsert_backend without
+    `host_row`), `api_key` encrypted like any facet. An id already in the store is
+    only recorded (the store copy wins, as it always did over config); an id recorded
+    earlier is skipped even when the store no longer has it (deleted in the console).
+    Returns the ids WRITTEN, in input order. Raises (nothing written) on any failure."""
+    written: list = []
+    with _wconn() as c:
+        raw = _settings_get(c, _CFG_IMPORT_KEY)
+        done = set(raw) if isinstance(raw, list) else set()
+        before = set(done)
+        present = {f"{t}:{n}" for n, t in
+                   (_facet_key(f) for r in _v2_rows(c) for f in r.get("facets") or ())}
+        for b in backends:
+            bid = f'{b.get("type", "openai")}:{b["name"]}'
+            if bid in done:
+                continue
+            if bid not in present:
+                _upsert_backend_in(c, dict(b))
+                present.add(bid)
+                written.append(bid)
+            done.add(bid)
+        if done != before:
+            _settings_put(c, _CFG_IMPORT_KEY, sorted(done))
+    return written
+
+
+def config_backends_imported() -> list:
+    """The backend ids import_config_backends has handled (sorted)."""
+    v = get_setting(_CFG_IMPORT_KEY, [])
+    return list(v) if isinstance(v, list) else []
 
 
 def delete_backend(name: str, btype: str = "openai") -> None:
@@ -1263,7 +1309,7 @@ PROVIDER_TOKEN_PREFIX = "provider_token_"
 # them for nothing.
 _BULK_SETTINGS = {"modelsrc_sha", "runpod_probe", "runpod_volumes", "runpod_volume_state",
                   "power_state", "backends_v2_migrated", "concurrency_group_migrated",
-                  "host_settings_migrated"}
+                  "host_settings_migrated", "config_backends_imported"}
 
 
 def _is_secret(key: str) -> bool:
