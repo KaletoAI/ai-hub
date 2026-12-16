@@ -1520,6 +1520,8 @@ stays as the ROLLBACK copy: while `_DUAL_WRITE_LEGACY` is on, every facade write
 applies the same change to it in the same transaction, so the previous code version
 finds current data — remove after acceptance. Rollback caveat: edits the OLD code makes
 after a rollback are not seen by v2 when rolling forward (the marker is already set).
+Host-level keys on a row (`max_concurrent`, `parallel_facets`, `discovery_interval_s`;
+phase 3) are described under Concurrency/busy below.
 `migrate_nanogpt` runs AFTER `init` (main's `load_config`, also on every hot reload),
 so it reads the store rows from `backends_v2` once migrated and renames the facet there
 and in the legacy table together. Discovery caches (`backend_models`/`backend_context`,
@@ -3221,15 +3223,32 @@ maps the alias, and exposes the resolved model. Recurring concepts:
   skipped; if that leaves the job unfinished, `_run_job` returns False and the job parks
   again (`_run_gen_now` → `_run_gen_parked`) with its `state` — tried backends, attempts,
   execution faults — carried over.
-  `concurrency_group` adds an account-wide budget across protocol-specific backend
-  ids: `backend_busy` sums inflight for every current member, including disabled/
-  draining members, against the lowest finite effective cap. Ungrouped behavior is
-  unchanged; current membership/caps and the global default stay hot-reloadable.
-  Core's two backends share one slot, and a streamed LLM response holds it until the
-  body ends or is closed. Existing no-await reservations and wakeups remain unchanged.
-  A removed/re-grouped backend is no longer a member; drain active work before
-  changing group membership. `test_concurrency_group.py` pins the cross-type cap,
-  disabled/draining members, cap changes and complete/aborted stream lifecycles.
+  **Host-level concurrency** (backends v2 phase 3; replaced the per-account
+  `concurrency_group`): a v2 host row may carry `max_concurrent` (cap on the SUM of
+  in-flight over ALL its facets), `parallel_facets` (absent = true; false = while any
+  facet has in-flight work, every OTHER facet is busy) and `discovery_interval_s`
+  (default for facets without their own, in `discovery_interval`). `rebuild_backends`
+  reads them from ONE `store.list_backend_hosts()` snapshot into `backend_host_row`
+  (bid → row name) and `host_rows` (row name → settings + facet bids) — never onto
+  the flat backend dicts, which a console save writes back. `backend_busy` checks the
+  facet's own cap (incl. the global default) first, then the host sum, then
+  exclusivity; it stays synchronous and await-free (it runs between resolve and
+  `_inflight_inc`). The host sum counts every facet of the row regardless of
+  enabled/draining — disabling or draining a facet does not finish its running
+  requests, so a save must not free the slot they still hold. A streamed LLM
+  response holds its slot until the body ends or is closed. Config-only backends
+  have no row and therefore no host settings; a host without settings behaves as
+  before. `/health`, the routing snapshot and `gateway_info` carry read-only
+  `host_row`/`host_max_concurrent`. `store.set_backend_host_fields` is the only
+  writer (unknown keys / invalid values / missing row → ValueError); the facade writes
+  rewrite the whole row, so the keys survive upserts, deletes and facet moves (they
+  stay with the ROW). `store.migrate_concurrency_groups` (run by `init` after the v2
+  migration, marker `concurrency_group_migrated`) turns a group whose members all sit
+  in one row into that row's `max_concurrent` (lowest finite member cap — own value,
+  else the STORED server default; a config.yaml default is not visible to the store —
+  unless the row already has one) and only warns for a group spread over several rows
+  (the account-wide cap no longer applies there); the field is removed from every
+  facet and from the legacy table. `test_host_concurrency.py` pins it.
 - **Power switch-off** (`_power_draining`, see `power.py` above): draining for LLM
   routing and for every generation job admitted AFTER the click; a job admitted BEFORE
   it keeps the backend (`_gen_routes(…, admitted)` / `_power_keeps`), and a new job
@@ -3255,8 +3274,8 @@ maps the alias, and exposes the resolved model. Recurring concepts:
   `_poll_is_due`: never polled, or the adapter instance changed since (a saved
   url/key/filter — `build_backend_adapters` keeps an unchanged backend's instance, so
   `apply_backend_change` now polls only what a save touched), or
-  `discovery_interval(b)` is up: the backend's own `discovery_interval_s`, else
-  `adapter.discovery_interval_default()` — None (= `health_check_interval`) for LAN
+  `discovery_interval(b)` is up: the backend's own `discovery_interval_s`, else its
+  v2 host row's (`host_rows`), else `adapter.discovery_interval_default()` — None (= `health_check_interval`) for LAN
   backends and ComfyUI/RunPod, `CLOUD_CATALOG_INTERVAL_S` 600 for non-LAN OpenAI/
   Anthropic, NanoGPT and ArliAI, `CLOUD_BALANCE_INTERVAL_S` 300 for Meshy/Tripo. A
   DOWN backend is due after `min(interval, health_check_interval)`, so a vendor
@@ -3706,8 +3725,13 @@ Every test file also says this in its own docstring; this is the overview.
   real PNG delivery, malformed results and final uncertain SDNext submits.
 - `test_arliai_console.py`: account-specific checkpoint saves, invalid saves preserving
   both stored and typed values, and generation input refusals before a job exists.
-- `test_concurrency_group.py`: an account cap shared by chat and images, releases,
-  independent groups, cap reloads, disabled/draining members and streams held to EOF.
+- `test_host_concurrency.py`: a host row's cap across facets of different types
+  (chat + images), release freeing the slot (and waking parked work), disabled/
+  draining facets still counting, `parallel_facets: false` blocking only the sibling,
+  facet and host caps both applying, a host without settings unchanged, the
+  discovery-interval fallback, host keys surviving facade upsert/delete/move, the
+  `set_backend_host_fields` refusals, streams held to EOF, and the
+  `concurrency_group` migration (one row, several rows, idempotent).
 - `test_wiro.py`: category mapping (realtime/llm skipped), clean-slug ids, signature
   and key-only headers, redaction, value precedence, sample defaults never sent,
   vendor control defaults verbatim, hidden items, slot expansion, task states,

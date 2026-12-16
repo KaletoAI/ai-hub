@@ -174,15 +174,16 @@ backends:
   #                                     # called through its Decisions API. On a llama-swap
   #                                     # backend: e.g. "laya, openjev-4b".
 
-  # ArliAI Core: two protocols, one conservative shared account slot.
-  # Same provider API key on both; subscription pricing is not per-token billing.
+  # ArliAI Core: two protocols on one account. Same provider API key on both;
+  # subscription pricing is not per-token billing. To share ONE account slot, give
+  # their common backend (host) max_concurrent: 1 in the console (host settings are
+  # store-only, not config.yaml).
   # - name: arli-chat
   #   type: openai
   #   url: https://api.arliai.com        # no /v1 suffix
   #   api_key: "<ArliAI API key>"
   #   paid: true                        # fallback priority; no read-timeout failover
   #   max_concurrent: 1
-  #   concurrency_group: arliai-core
   #   model_context: "*=32768"          # Core context cap, not the model's maximum
   # - name: arli-images
   #   type: arliai                      # SDNext /v1/txt2img, not OpenAI images
@@ -190,7 +191,6 @@ backends:
   #   api_key: "<ArliAI API key>"
   #   paid: true
   #   max_concurrent: 1
-  #   concurrency_group: arliai-core
   #   max_image_pixels: 3000000         # Core: width * height <= 3 megapixels
   #   max_wait: 600
 

@@ -336,12 +336,17 @@ cloud API). Missing/`0` = unlimited. The counter is released when the response
 **completes** — including when a streamed response finishes, not when headers are
 sent. Busy state shows in `/health` and the **Input & Routing → Chat aliases** tab.
 
-`concurrency_group` optionally shares that budget across several backends, including
-different protocols. Set the same group name and `max_concurrent: 1` on an ArliAI
-Core chat backend and its image backend: a chat stream then occupies the image
-slot too, until its body ends. The group uses the **lowest finite effective cap**
-of its current members; disabled/draining members still count while requests run.
-Blank group = the existing independent per-backend limits. Editable in Backends.
+A **host-level** cap shares a budget across all the backends of one host (one
+machine or one account, stored as one backend row with several types): the host's
+`max_concurrent` caps the **sum** of in-flight requests over all of them, including
+different protocols, and `parallel_facets: false` lets only one of them work at a
+time (while one has requests in flight, the others are busy). Disabled/draining
+backends of the host still count while their requests run. Each backend's own cap
+applies as well. A host without these settings behaves exactly as before. Host
+settings live in the console store only (not in `config.yaml`); the former
+per-backend `concurrency_group` is gone — a store upgrade moves a group whose members
+share one host onto that host's `max_concurrent` (lowest finite member cap) and only
+logs a warning for a group spread over several hosts.
 
 ### Per-backend model filters
 
@@ -623,7 +628,8 @@ or a `503` (with `Retry-After`) if the wait runs out.
 
 **Discovery cadence.** Every backend is polled on its own clock, so a slow vendor
 never delays a LAN poll. A healthy backend is polled every `discovery_interval_s`
-(per backend, Backends tab; blank = type default): LAN backends and ComfyUI/RunPod
+(per backend, Backends tab; blank = its host's `discovery_interval_s` if set, else the
+type default): LAN backends and ComfyUI/RunPod
 follow `health_check_interval` (30 s), cloud catalogs (OpenAI-compatible vendors,
 Anthropic, NanoGPT, Venice, wiro, LU Labs, ArliAI) 600 s, Meshy/Tripo credit balance 300 s. A saved change
 to a backend polls that backend at once; a DOWN backend is retried at least every
@@ -1029,7 +1035,9 @@ ArliAI uses two protocols at the same origin, <https://api.arliai.com>:
 Do not append `/v1` to the backend URL. Both use the account's Bearer API key.
 The [Core plan](https://www.arliai.com/pricing) includes a 32,768-token context
 limit, one simultaneous request, and image generation up to 3 megapixels per
-generation. The shared group below conservatively serializes chat and image work.
+generation. Both backends below share the URL host, so in the console they are ONE
+backend (host) with a chat and an image type; give that backend `max_concurrent: 1`
+to serialize chat and image work across the account.
 
 ```yaml
 backends:
@@ -1038,7 +1046,6 @@ backends:
     url: https://api.arliai.com
     api_key: "<ArliAI API key>"
     max_concurrent: 1
-    concurrency_group: arliai-core
     model_context: "*=32768"
     paid: true
   - name: arli-images
@@ -1046,7 +1053,6 @@ backends:
     url: https://api.arliai.com
     api_key: "<ArliAI API key>"
     max_concurrent: 1
-    concurrency_group: arliai-core
     max_image_pixels: 3000000
     max_wait: 600
     paid: true
@@ -1070,7 +1076,10 @@ image_models:
 it does not invent per-token/image prices for this subscription. The image type
 does not force that flag, unlike per-task Meshy/Tripo and per-second RunPod.
 
-In `/ui`, add both backends with the same **concurrency group** and cap. For the
+In `/ui`, add both backends (same URL host, so they become one backend with two
+types) and give each `max_concurrent` 1; the shared host cap is a host-level
+setting that the console does not edit yet (it is kept by a store upgrade from an
+old `concurrency_group`). For the
 LLM backend, set **Models → context windows** to `*=32768`; do not enable
 `serverless_only`, which requires token pricing. Create a media alias on the
 ArliAI backend without a workflow JSON, then enter its exact **checkpoint** in
@@ -1135,7 +1144,7 @@ backends:
 ```
 
 The backend is always **paid**. `max_concurrent` covers text **and** media together;
-no second backend or `concurrency_group` is required. The job store starts for a
+no second backend or host-level cap is required. The job store starts for a
 generation backend even without configured aliases.
 
 In `/ui → Backends`, select `nanogpt`. Then open **Playground → Media** and select

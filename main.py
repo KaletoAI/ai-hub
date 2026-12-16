@@ -207,11 +207,25 @@ def rebuild_backends() -> None:
     configured `priority` order so listings stay stable — priority no longer routes
     anything (spec 2026-09-01). Also rebuilds the host grouping maps. Call after
     config reload or any store backend change."""
-    global backends, backend_hosts, host_backends
+    global backends, backend_hosts, host_backends, backend_host_row, host_rows
     merged = {backend_id(b): b for b in config_backends}
+    rows = []
     if store.is_active():
-        for b in store.list_backends():
+        # ONE read gives both the facets and their host rows (one consistent snapshot);
+        # the facets in store.list_backends() order.
+        rows = store.list_backend_hosts()
+        facets = sorted((f for r in rows for f in r.get("facets") or ()),
+                        key=lambda f: (str(f.get("name")), str(f.get("type", "openai"))))
+        for b in facets:
             merged[backend_id(b)] = b      # store overrides config per (name, type)
+    row_of: dict = {}
+    row_settings: dict = {}
+    for r in rows:
+        bids = [backend_id(f) for f in r.get("facets") or ()]
+        row_settings[r["name"]] = {**{k: r[k] for k in store.HOST_FIELDS if k in r},
+                                   "bids": bids}
+        for bid in bids:
+            row_of[bid] = r["name"]
     backends = sorted(merged.values(), key=lambda b: b.get("priority", 100))   # list order only
     _warn_gen_name_clashes(backends)
     for b in backends:
@@ -227,6 +241,7 @@ def rebuild_backends() -> None:
     sync_host_controllers()
     sync_volume_controllers()
     backend_hosts = {backend_id(b): backend_host(b) for b in backends}
+    backend_host_row, host_rows = row_of, row_settings
     host_backends = {}
     for bid, h in backend_hosts.items():
         host_backends.setdefault(h, []).append(bid)
@@ -336,6 +351,11 @@ backend_inflight: dict[str, int] = {}                          # name → curren
 backend_hosts: dict[str, str] = {}                             # bid → host (explicit `host` or URL IP)
 backend_tps: dict[str, float] = {}                             # bid → EWMA output tok/s (speed routing; runtime-only, resets on restart)
 host_backends: dict[str, list] = {}                            # host → [bid, …] (rebuild_backends)
+# Backends v2 host ROWS (store.list_backend_hosts, rebuild_backends) — the host-level
+# settings live here and NEVER on the flat backend dicts (a save writes those back).
+# Store facets only: a config-only backend has no row and so no host settings.
+backend_host_row: dict[str, str] = {}                          # bid → v2 row name
+host_rows: dict[str, dict] = {}                                # row name → {max_concurrent?, parallel_facets?, discovery_interval_s?, "bids": [bid, …]}
 hosts_meta: dict[str, dict] = {}                               # host → {label, avoid_llm_during_media, …}
 backend_adapters: dict = {}                                    # name → BackendAdapter instance
 gen_speed: dict = {}                                           # "alias|bid" → routing seconds: median of gen_speed_runs
@@ -572,26 +592,47 @@ def backend_max_concurrent(backend: dict) -> Optional[int]:
     return v if isinstance(v, int) and v > 0 else None
 
 
+def _host_row(backend: dict) -> Optional[dict]:
+    """The v2 host row settings of this backend (host_rows entry), None for a
+    config-only backend."""
+    return host_rows.get(backend_host_row.get(backend_id(backend)))
+
+
+def host_max_concurrent(backend: dict) -> Optional[int]:
+    """The host row's cap on the summed in-flight of all its facets, None = none."""
+    row = _host_row(backend)
+    v = row.get("max_concurrent") if row else None
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
+
+
 def backend_busy(backend: dict) -> bool:
-    """At the backend's own cap or its shared account group's lowest finite cap."""
+    """Busy when (a) the backend's own cap (or the global default) is reached, (b) its
+    host row's `max_concurrent` is reached by the SUM of in-flight over all the host's
+    facets, or (c) the host has `parallel_facets: false` and ANOTHER facet of it has
+    in-flight work. Synchronous and await-free: it runs between resolve and
+    _inflight_inc. The host sum counts every facet of the row, not enabled_backends():
+    disabling/draining a facet does not finish its running requests, and a save must
+    not free the slot they still hold."""
+    bid = backend_id(backend)
     cap = backend_max_concurrent(backend)
-    if cap is not None and backend_inflight.get(backend_id(backend), 0) >= cap:
+    if cap is not None and backend_inflight.get(bid, 0) >= cap:
         return True
-    group = backend.get("concurrency_group")
-    if not isinstance(group, str) or not group:
+    row = _host_row(backend)
+    if not row:
         return False
-    group_cap = None
-    group_inflight = 0
-    # Use every current member, not enabled_backends(): disabling/draining a backend
-    # does not finish its active requests, and a save must not free their account slot.
-    for member in backends:
-        if member.get("concurrency_group") != group:
-            continue
-        member_cap = backend_max_concurrent(member)
-        if member_cap is not None and (group_cap is None or member_cap < group_cap):
-            group_cap = member_cap
-        group_inflight += backend_inflight.get(backend_id(member), 0)
-    return group_cap is not None and group_inflight >= group_cap
+    host_cap = host_max_concurrent(backend)
+    exclusive = row.get("parallel_facets") is False
+    if host_cap is None and not exclusive:
+        return False
+    total = others = 0
+    for fb in row.get("bids") or ():
+        n = backend_inflight.get(fb, 0)
+        total += n
+        if fb != bid:
+            others += n
+    if host_cap is not None and total >= host_cap:
+        return True
+    return exclusive and others > 0
 
 
 # ── Graceful drain (take a backend offline once idle) ─────────────────────────
@@ -1143,10 +1184,15 @@ _BOOT_DISCOVERY_WAIT_S = 10.0          # boot waits this long for the first roun
 
 def discovery_interval(b: dict) -> float:
     """Seconds between two background polls of a HEALTHY backend: its own
-    `discovery_interval_s`, else its type's default, else `health_check_interval`."""
+    `discovery_interval_s`, else its host row's, else its type's default, else
+    `health_check_interval`."""
     own = b.get("discovery_interval_s")
     if isinstance(own, (int, float)) and not isinstance(own, bool) and own > 0:
         return float(own)
+    row = _host_row(b)
+    hv = row.get("discovery_interval_s") if row else None
+    if isinstance(hv, (int, float)) and not isinstance(hv, bool) and hv > 0:
+        return float(hv)
     ad = backend_adapters.get(backend_id(b))
     default = ad.discovery_interval_default() if ad is not None else None
     return float(default) if default else float(max(1, health_check_interval))
@@ -6199,6 +6245,7 @@ def dashboard_snapshot() -> dict:
             "busy": en and backend_busy(b), "inflight": backend_inflight.get(bid, 0),
             "draining": is_draining(b),
             "max_concurrent": backend_max_concurrent(b),
+            "host_row": backend_host_row.get(bid), "host_max_concurrent": host_max_concurrent(b),
             "models": len(backend_models.get(bid, set())),
             "reqs_1h": reqs_1h,
             "sampling_defaults": b.get("sampling_defaults") or None,
@@ -6595,7 +6642,9 @@ def gateway_info() -> dict:
             "draining": backend_id(b) in _draining,
             "models": len(backend_models.get(backend_id(b), set())), "url": b["url"],
             "max_concurrent": b.get("max_concurrent"),
-            "concurrency_group": b.get("concurrency_group"),
+            # read-only host-row facts (backends v2); never part of a save
+            "host_row": backend_host_row.get(backend_id(b)),
+            "host_max_concurrent": host_max_concurrent(b),
             "max_image_pixels": b.get("max_image_pixels"),
             "model_context": b.get("model_context"),
             "model_pricing": b.get("model_pricing"),
@@ -10446,6 +10495,8 @@ async def health(verbose: bool = True) -> dict:
                 "busy": is_enabled(b) and backend_busy(b),
                 "inflight": backend_inflight.get(backend_id(b), 0),
                 "max_concurrent": backend_max_concurrent(b),
+                "host_row": backend_host_row.get(backend_id(b)),
+                "host_max_concurrent": host_max_concurrent(b),
                 "paid": bool(b.get("paid")),
                 "tps": round(backend_tps.get(backend_id(b), 0.0), 1),
                 "sampling_defaults": b.get("sampling_defaults") or None,

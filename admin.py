@@ -2268,11 +2268,6 @@ def _backend_form(b: Optional[dict], hosts: list, prefill: Optional[dict] = None
               "(a cloud API). The scheduler sends a request to the fastest free <b>unpaid</b> backend "
               "and reaches for a paid one only when no unpaid backend is free.</p>"
             + _field("max_concurrent", _inp("max_concurrent", g("max_concurrent"), placeholder="optional, e.g. 1", typ="number"))
-            + _field("concurrency group", _inp("concurrency_group", g("concurrency_group"),
-                                               placeholder="e.g. arliai-core"),
-                     hint="Backends with the same group share one in-flight budget, including "
-                          "chat streams and media jobs. Set <code>max_concurrent=1</code> on both "
-                          "ArliAI Core backends. Blank = independent backend limits.")
             + _field("discovery interval s", _inp("discovery_interval_s", g("discovery_interval_s"),
                                                   placeholder="blank = type default", typ="number"),
                      hint="Seconds between two background discovery polls while the backend is "
@@ -3357,11 +3352,6 @@ async def backend_save(request: Request):
         b["max_concurrent"] = mc
     else:
         b.pop("max_concurrent", None)
-    group = (f.get("concurrency_group", "") or "").strip()
-    if group:
-        b["concurrency_group"] = group
-    else:
-        b.pop("concurrency_group", None)
     di, di_err = _int_field(f.get("discovery_interval_s"), "discovery interval s",
                             "type default", minimum=1)
     if di_err:

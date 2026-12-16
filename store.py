@@ -200,6 +200,7 @@ def init(db_path: str = "store.db") -> None:
             )
         """)
     migrate_backends_v2()
+    migrate_concurrency_groups()
     _active = True
     logger.info(f"store: generation aliases at {_DB_PATH}")
 
@@ -611,6 +612,119 @@ def get_backend_host(name: str) -> Optional[dict]:
     r["facets"] = [_dec_facet(f) for f in r.get("facets") or ()]
     return r
 
+
+# Host-level settings (backends v2, phase 3): optional keys on the v2 ROW, never on a
+# facet — they describe the machine/account, so a facet moved to another row leaves
+# them behind. Every facade write above rewrites the whole row dict it loaded, so these
+# keys survive upserts, deletes and moves; a row dropped for lack of facets takes them
+# along. main.rebuild_backends reads them into its own maps (never onto the flat
+# backend dicts, which are what a save writes back).
+#   max_concurrent       int > 0  — cap on the SUM of in-flight work over all facets
+#   parallel_facets      bool     — False: one facet working makes every other busy
+#                                   (absent = True)
+#   discovery_interval_s number>0 — default for facets without their own
+HOST_FIELDS = ("max_concurrent", "parallel_facets", "discovery_interval_s")
+
+
+def _valid_host_field(key: str, value) -> bool:
+    if key == "max_concurrent":
+        return isinstance(value, int) and not isinstance(value, bool) and value > 0
+    if key == "parallel_facets":
+        return isinstance(value, bool)
+    if key == "discovery_interval_s":
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and value > 0 and value != float("inf"))
+    return False
+
+
+def set_backend_host_fields(name: str, fields: dict) -> None:
+    """Set/remove host-level keys on the v2 row `name`: a None value removes the key.
+    Refuses (ValueError, nothing written) an unknown key, an invalid value or a row
+    that does not exist."""
+    unknown = sorted(set(fields) - set(HOST_FIELDS))
+    if unknown:
+        raise ValueError(f"unknown backend host field(s): {', '.join(map(str, unknown))}")
+    for k, v in fields.items():
+        if v is not None and not _valid_host_field(k, v):
+            raise ValueError(f"invalid value for backend host field {k}: {v!r}")
+    with _wconn() as c:
+        r = c.execute("SELECT json FROM backends_v2 WHERE name=?", (name,)).fetchone()
+        if r is None:
+            raise ValueError(f"no backend host named {name!r}")
+        row = json.loads(r["json"])
+        for k, v in fields.items():
+            if v is None:
+                row.pop(k, None)
+            else:
+                row[k] = v
+        _v2_put(c, row)
+
+
+_CG_MARKER = "concurrency_group_migrated"
+
+
+def migrate_concurrency_groups() -> bool:
+    """One-time removal of the per-facet `concurrency_group` (replaced by the host
+    row's `max_concurrent`). A group whose members all sit in ONE v2 row gives that
+    row the lowest finite member cap (a member's own `max_concurrent`, else the stored
+    server default) unless the row already has a cap; a group spread over several rows
+    only loses the field, with one warning. The field is removed from every facet (and
+    the legacy rollback table while _DUAL_WRITE_LEGACY is on). Idempotent (settings
+    marker), one transaction, runs after migrate_backends_v2; nothing is decrypted.
+    True when it ran."""
+    warnings: list = []
+    with _wconn() as c:
+        if c.execute("SELECT 1 FROM settings WHERE key=?", (_CG_MARKER,)).fetchone():
+            return False
+        if not _v2_migrated(c):
+            return False
+        rows = _v2_rows(c)
+        d = c.execute("SELECT value_json FROM settings WHERE key='max_concurrent'").fetchone()
+        default = json.loads(d["value_json"]) if d else None
+
+        def cap(f: dict):
+            v = f.get("max_concurrent") if "max_concurrent" in f else default
+            return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
+
+        groups: dict = {}
+        for r in rows:
+            for f in r["facets"]:
+                g = f.get("concurrency_group")
+                if isinstance(g, str) and g.strip():
+                    groups.setdefault(g, []).append((r, f))
+        for g, members in sorted(groups.items()):
+            owners = {r["name"] for r, _f in members}
+            if len(owners) > 1:
+                bids = ", ".join(sorted(f"{f.get('type', 'openai')}:{f.get('name')}"
+                                        for _r, f in members))
+                warnings.append(
+                    f"store: concurrency_group '{g}' spans several backends "
+                    f"({', '.join(sorted(owners))}: {bids}) — the account-wide cap no "
+                    "longer applies; put them on one backend")
+                continue
+            row = members[0][0]
+            caps = [x for x in (cap(f) for _r, f in members) if x is not None]
+            if caps and not _valid_host_field("max_concurrent", row.get("max_concurrent")):
+                row["max_concurrent"] = min(caps)
+        for r in rows:
+            had = any("concurrency_group" in f for f in r["facets"])
+            for f in r["facets"]:
+                f.pop("concurrency_group", None)
+            if had:
+                _v2_put(c, r)
+        if _DUAL_WRITE_LEGACY:
+            for lr in c.execute("SELECT name, type, json FROM backends").fetchall():
+                data = json.loads(lr["json"])
+                if "concurrency_group" in data:
+                    data.pop("concurrency_group")
+                    c.execute("UPDATE backends SET json=? WHERE name=? AND type=?",
+                              (json.dumps(data), lr["name"], lr["type"]))
+        c.execute("INSERT INTO settings (key, value_json, updated) VALUES (?,?,?)",
+                  (_CG_MARKER, json.dumps(int(time.time())), int(time.time())))
+    for w in warnings:
+        logger.warning(w)
+    return True
+
 def migrate_nanogpt(config_backends=(), legacy_alias_backends=()) -> dict:
     """Cut over the old media type without overwriting another account.
 
@@ -830,7 +944,7 @@ PROVIDER_TOKEN_PREFIX = "provider_token_"
 # every "all settings" reader (the Server tab, the startup overlay) would parse and hold
 # them for nothing.
 _BULK_SETTINGS = {"modelsrc_sha", "runpod_probe", "runpod_volumes", "runpod_volume_state",
-                  "power_state", "backends_v2_migrated"}
+                  "power_state", "backends_v2_migrated", "concurrency_group_migrated"}
 
 
 def _is_secret(key: str) -> bool:
