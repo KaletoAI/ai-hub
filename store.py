@@ -18,10 +18,12 @@ import json
 import logging
 import os
 import sqlite3
+import ipaddress
 import struct
 import time
 from contextlib import contextmanager
 from typing import Optional
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +190,16 @@ def init(db_path: str = "store.db") -> None:
                 updated    INTEGER NOT NULL
             )
         """)
+        # Backends v2: ONE row per physical host, its backends as "facets" (each facet
+        # is a verbatim flat backend dict). Filled once from `backends` below.
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS backends_v2 (
+                name    TEXT PRIMARY KEY,
+                json    TEXT NOT NULL,
+                updated INTEGER NOT NULL
+            )
+        """)
+    migrate_backends_v2()
     _active = True
     logger.info(f"store: generation aliases at {_DB_PATH}")
 
@@ -203,6 +215,24 @@ def _conn():
     try:
         yield conn
         conn.commit()
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _wconn():
+    """A write transaction that holds SQLite's write lock from its FIRST statement
+    (BEGIN IMMEDIATE), so a read-modify-write of a JSON row cannot interleave with
+    another writer. Commits on success, rolls back on any exception."""
+    conn = sqlite3.connect(_DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -362,32 +392,244 @@ def set_alias_guide(cands: list, guide: str, prompt_template: str) -> None:
 # ── Backends (UI-added, additive to config) ─────────────────────────────────────
 # api_key is stored encrypted (encrypt_secret) and decrypted on read, so callers
 # always see/store plaintext while the DB never holds it.
+#
+# Storage (backends v2): table `backends_v2`, ONE row per physical host
+#   {"name", "address", "group_key", "facets": [<flat backend dict>, ...]}
+# where each facet is a VERBATIM flat backend dict (routing name + type unchanged,
+# api_key encrypted). The flat facade below (list/get/upsert/delete_backend) keeps
+# its old signatures and results; main/admin see no difference. The old table
+# `backends` is the rollback copy: filled by the one-time migration's source and,
+# while _DUAL_WRITE_LEGACY is on, kept equal by every facade write.
+
+# Dual-write every facade change into the legacy `backends` table too, so a rollback
+# to the pre-v2 code finds current data. REMOVE after backends v2 is accepted.
+_DUAL_WRITE_LEGACY = True
+
+_V2_MARKER = "backends_v2_migrated"
+
+
+def backend_group_key(b: dict) -> str:
+    """The host a flat backend belongs to — the same rule as main.backend_host: the
+    explicit `host` field (stripped), else the URL's hostname, else its name."""
+    h = str(b.get("host") or "").strip()
+    if h:
+        return h
+    try:
+        return urlparse(b.get("url") or "").hostname or b["name"]
+    except Exception:
+        return b["name"]
+
+
+def _facet_key(f: dict) -> tuple:
+    return (f.get("name"), f.get("type", "openai"))
+
+
+def _facet_sort(f: dict) -> tuple:
+    n, t = _facet_key(f)
+    return (str(n), str(t))
+
+
+def _is_ip(s: str) -> bool:
+    try:
+        ipaddress.ip_address(s.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def _url_hostname(f: dict) -> str:
+    try:
+        return urlparse(f.get("url") or "").hostname or ""
+    except Exception:
+        return ""
+
+
+def _new_host_row(group_key: str, facets: list, taken: set) -> dict:
+    """A new v2 row for `facets` (sorted): all facets one name → that name; else an
+    explicit, non-IP `host` → it; else the first facet's name. Unique in `taken`
+    (which is updated) by "-2", "-3", …; `address` = first URL hostname."""
+    facets = sorted(facets, key=_facet_sort)
+    names = {str(f.get("name")) for f in facets}
+    explicit = {str(f.get("host") or "").strip() for f in facets} - {""}
+    if len(names) == 1:
+        base = names.pop()
+    elif group_key in explicit and not _is_ip(group_key):
+        base = group_key
+    else:
+        base = str(facets[0].get("name"))
+    name, n = base, 2
+    while name in taken:
+        name = f"{base}-{n}"
+        n += 1
+    taken.add(name)
+    address = next((h for h in map(_url_hostname, facets) if h), "")
+    return {"name": name, "address": address, "group_key": group_key, "facets": facets}
+
+
+def _enc_facet(backend: dict) -> dict:
+    d = dict(backend)
+    if d.get("api_key"):
+        d["api_key"] = encrypt_secret(d["api_key"])
+    return d
+
+
+def _dec_facet(f: dict) -> dict:
+    d = dict(f)
+    if d.get("api_key"):
+        d["api_key"] = decrypt_secret(d["api_key"])
+    return d
+
+
+def _v2_rows(c) -> list:
+    return [json.loads(r["json"]) for r in
+            c.execute("SELECT json FROM backends_v2 ORDER BY name").fetchall()]
+
+
+def _v2_put(c, row: dict) -> None:
+    row["facets"] = sorted(row["facets"], key=_facet_sort)
+    c.execute("INSERT INTO backends_v2 (name, json, updated) VALUES (?,?,?) "
+              "ON CONFLICT(name) DO UPDATE SET json=excluded.json, updated=excluded.updated",
+              (row["name"], json.dumps(row), int(time.time())))
+
+
+def _v2_drop(c, name: str) -> None:
+    c.execute("DELETE FROM backends_v2 WHERE name=?", (name,))
+
+
+def _v2_migrated(c) -> bool:
+    return c.execute("SELECT 1 FROM settings WHERE key=?", (_V2_MARKER,)).fetchone() is not None
+
+
+def migrate_backends_v2() -> bool:
+    """One-time copy `backends` → `backends_v2`, grouped by backend_group_key.
+    Idempotent (settings marker), one transaction; True when it ran. Encrypted keys
+    are copied verbatim (encrypt_secret passes `enc:v1:` through — nothing is
+    decrypted, so a wrong secret.key cannot lose a key here); only a LEGACY plaintext
+    key gets encrypted. The old table is left untouched (rollback copy)."""
+    with _wconn() as c:
+        if _v2_migrated(c):
+            return False
+        c.execute("DELETE FROM backends_v2")      # no marker = nothing committed is v2's
+        groups: dict = {}
+        for r in c.execute("SELECT json FROM backends ORDER BY name, type").fetchall():
+            f = _enc_facet(json.loads(r["json"]))
+            groups.setdefault(backend_group_key(f), []).append(f)
+        taken: set = set()
+        for key, facets in sorted(groups.items(),
+                                  key=lambda kv: min(_facet_sort(f) for f in kv[1])):
+            _v2_put(c, _new_host_row(key, facets, taken))
+        c.execute("INSERT INTO settings (key, value_json, updated) VALUES (?,?,?)",
+                  (_V2_MARKER, json.dumps(int(time.time())), int(time.time())))
+    logger.info(f"store: backends migrated to backends_v2 ({len(taken)} host(s))")
+    return True
+
+
+def _legacy_put(c, f: dict) -> None:
+    c.execute("INSERT INTO backends (name, type, json, updated) VALUES (?,?,?,?) "
+              "ON CONFLICT(name, type) DO UPDATE SET json=excluded.json, updated=excluded.updated",
+              (f["name"], f.get("type", "openai"), json.dumps(f), int(time.time())))
+
 
 def list_backends() -> list:
-    return [_decode_secret_json(r["json"]) for r in _rows_all("backends", ("json",), "name")]
+    """Every backend as a flat dict (api_key decrypted), ordered by (name, type)."""
+    with _conn() as c:
+        rows = _v2_rows(c)
+    facets = [f for r in rows for f in r.get("facets") or ()]
+    return [_dec_facet(f) for f in sorted(facets, key=_facet_sort)]
 
 
 def get_backend(name: str, btype: str = "openai") -> Optional[dict]:
-    raw = _row_get("backends", ("name", "type"), (name, btype), "json")
-    return _decode_secret_json(raw) if raw else None
+    with _conn() as c:
+        rows = _v2_rows(c)
+    for r in rows:
+        for f in r.get("facets") or ():
+            if _facet_key(f) == (name, btype):
+                return _dec_facet(f)
+    return None
 
 
 def upsert_backend(backend: dict) -> None:
-    _row_upsert("backends", ("name", "type"), (backend["name"], backend.get("type", "openai")),
-                "json", _encode_secret_json(backend))
+    """Insert/replace the facet (name, type). Same host → replaced in place; another
+    host (`host` or URL edited) → moved to that host's row (created if needed), and a
+    row left without facets is deleted."""
+    key = (backend["name"], backend.get("type", "openai"))
+    fac = _enc_facet(backend)
+    gkey = backend_group_key(backend)
+    with _wconn() as c:
+        rows = _v2_rows(c)
+        cur = next((r for r in rows if any(_facet_key(f) == key for f in r["facets"])), None)
+        if cur is not None and cur.get("group_key") == gkey:
+            cur["facets"] = [fac if _facet_key(f) == key else f for f in cur["facets"]]
+            _v2_put(c, cur)
+        else:
+            if cur is not None:
+                cur["facets"] = [f for f in cur["facets"] if _facet_key(f) != key]
+                if cur["facets"]:
+                    _v2_put(c, cur)
+                else:
+                    _v2_drop(c, cur["name"])
+                    rows = [r for r in rows if r is not cur]
+            dest = next((r for r in rows if r.get("group_key") == gkey and r is not cur), None)
+            if dest is not None:
+                dest["facets"].append(fac)
+                _v2_put(c, dest)
+            else:
+                _v2_put(c, _new_host_row(gkey, [fac], {r["name"] for r in rows}))
+        if _DUAL_WRITE_LEGACY:
+            _legacy_put(c, fac)
 
 
 def delete_backend(name: str, btype: str = "openai") -> None:
-    _row_delete("backends", ("name", "type"), (name, btype))
+    with _wconn() as c:
+        for r in _v2_rows(c):
+            kept = [f for f in r["facets"] if _facet_key(f) != (name, btype)]
+            if len(kept) == len(r["facets"]):
+                continue
+            if kept:
+                r["facets"] = kept
+                _v2_put(c, r)
+            else:
+                _v2_drop(c, r["name"])
+        if _DUAL_WRITE_LEGACY:
+            c.execute("DELETE FROM backends WHERE name=? AND type=?", (name, btype))
+
+
+def list_backend_hosts() -> list:
+    """Every v2 backend (host) with its facets, api_keys decrypted; by name."""
+    with _conn() as c:
+        rows = _v2_rows(c)
+    for r in rows:
+        r["facets"] = [_dec_facet(f) for f in r.get("facets") or ()]
+    return rows
+
+
+def get_backend_host(name: str) -> Optional[dict]:
+    raw = _row_get("backends_v2", ("name",), (name,), "json")
+    if not raw:
+        return None
+    r = json.loads(raw)
+    r["facets"] = [_dec_facet(f) for f in r.get("facets") or ()]
+    return r
 
 def migrate_nanogpt(config_backends=(), legacy_alias_backends=()) -> dict:
     """Cut over the old media type without overwriting another account.
 
     Persist the name mapping so reloads of an old config keep the same identity.
     Encrypted secrets are moved verbatim, never decrypted or re-encrypted here.
+
+    Backends v2: store.init migrates `backends` → `backends_v2` BEFORE main's
+    load_config calls this, so the store rows are read from backends_v2 once it is
+    migrated, and a rename is applied to the facet there (same transaction) AND, while
+    _DUAL_WRITE_LEGACY is on, to the legacy table — both stay equal in either order.
     """
-    with _conn() as c:
-        rows = c.execute("SELECT name,type,json FROM backends").fetchall()
+    with _wconn() as c:
+        v2 = _v2_migrated(c)
+        v2_rows = _v2_rows(c) if v2 else []
+        if v2:
+            rows = [{"name": f.get("name"), "type": f.get("type", "openai"), "json": json.dumps(f)}
+                    for r in v2_rows for f in r["facets"]]
+        else:
+            rows = c.execute("SELECT name,type,json FROM backends").fetchall()
         saved = c.execute("SELECT value_json FROM settings WHERE key=?",
                           ("nanogpt_migration_names",)).fetchone()
         names = json.loads(saved["value_json"]) if saved else {}
@@ -420,17 +662,31 @@ def migrate_nanogpt(config_backends=(), legacy_alias_backends=()) -> dict:
             names[name] = target
             occupied.add(target)
             public.add(target)
+        renamed: set = set()
         for row in rows:
             if row["type"] != "nanogpt_media":
                 continue
             target = names[row["name"]]
             data = json.loads(row["json"])
             data.update(name=target, type="nanogpt")
-            if c.execute("SELECT 1 FROM backends WHERE name=? AND type='nanogpt'",
-                         (target,)).fetchone():
+            if target in renamed or any(r["name"] == target and r["type"] == "nanogpt"
+                                        for r in rows) or (
+                    (not v2 or _DUAL_WRITE_LEGACY) and
+                    c.execute("SELECT 1 FROM backends WHERE name=? AND type='nanogpt'",
+                              (target,)).fetchone()):
                 raise ValueError(f"NanoGPT migration target '{target}' already exists")
-            c.execute("UPDATE backends SET name=?,type='nanogpt',json=? WHERE name=? AND type=?",
-                      (target, json.dumps(data), row["name"], row["type"]))
+            if not v2 or _DUAL_WRITE_LEGACY:
+                c.execute("UPDATE backends SET name=?,type='nanogpt',json=? WHERE name=? AND type=?",
+                          (target, json.dumps(data), row["name"], row["type"]))
+            if v2:
+                old_key = (row["name"], row["type"])
+                for hr in v2_rows:
+                    if any(_facet_key(f) == old_key for f in hr["facets"]):
+                        hr["facets"] = [data if _facet_key(f) == old_key else f
+                                        for f in hr["facets"]]
+                        _v2_put(c, hr)
+                        break
+            renamed.add(target)
         # Config-only backends also have discovery caches, without a backend row.
         for source, target in names.items():
             old_bid, new_bid = "nanogpt_media:" + source, "nanogpt:" + target
@@ -574,7 +830,7 @@ PROVIDER_TOKEN_PREFIX = "provider_token_"
 # every "all settings" reader (the Server tab, the startup overlay) would parse and hold
 # them for nothing.
 _BULK_SETTINGS = {"modelsrc_sha", "runpod_probe", "runpod_volumes", "runpod_volume_state",
-                  "power_state"}
+                  "power_state", "backends_v2_migrated"}
 
 
 def _is_secret(key: str) -> bool:

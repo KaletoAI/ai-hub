@@ -327,6 +327,20 @@ class DrawnFieldsStayBlank(unittest.TestCase):
     workflow's value (seed 123456) therefore ran every playground job with that one
     seed, while the API drew a fresh one — a 🎲 field that never rolled."""
 
+    def setUp(self):
+        # Hermetic store: the form lists aliases; an un-init()ed store would open
+        # whatever store.db sits in the cwd (or create an empty one there).
+        import store
+        saved = (store._DB_PATH, store._active, store._MASTER_KEY)
+        tmp = tempfile.TemporaryDirectory()
+
+        def restore():
+            store._DB_PATH, store._active, store._MASTER_KEY = saved
+            tmp.cleanup()
+        self.addCleanup(restore)
+        store._MASTER_KEY = os.urandom(32)
+        store.init(os.path.join(tmp.name, "store.db"))
+
     def _input(self, html, name):
         import re
         return re.search(r'<input[^>]*name="%s"[^>]*>' % name, html).group(0)

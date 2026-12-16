@@ -1503,6 +1503,28 @@ blank keeps the stored key, and for a config backend being copied into the store
 `backend_save` takes it from the live backend via `_backend_api_key` — the summary only
 carries `api_key_set`; `test_backend_key_field.py`).
 
+**Backends v2 (`backends_v2`, refactor phase 1 — storage only).** Backends are stored
+as ONE row per physical host: `{name, address, group_key, facets: [...]}`, each facet
+a VERBATIM flat backend dict (routing `name`/`type` unchanged, `api_key` encrypted).
+Grouping key `backend_group_key` = the same rule as `main.backend_host` (explicit
+`host` stripped, else URL hostname, else name). A new host is named after its facets'
+common name, else an explicit non-IP `host`, else the first facet's name; clashes get
+`-2`, `-3`, … . The flat facade (`list/get/upsert/delete_backend`) keeps its old
+signatures and results, so main/admin did not change: an upsert whose grouping key
+changed (the console edited `host`/URL) moves the facet to that host's row, and a row
+left without facets is deleted. `migrate_backends_v2` (run by `init`) copies
+`backends` once, in one `BEGIN IMMEDIATE` transaction, guarded by the settings marker
+`backends_v2_migrated` (hidden from `get_settings`); encrypted keys are copied
+verbatim (nothing decrypted, so a wrong `secret.key` cannot lose one). The old table
+stays as the ROLLBACK copy: while `_DUAL_WRITE_LEGACY` is on, every facade write
+applies the same change to it in the same transaction, so the previous code version
+finds current data — remove after acceptance. Rollback caveat: edits the OLD code makes
+after a rollback are not seen by v2 when rolling forward (the marker is already set).
+`migrate_nanogpt` runs AFTER `init` (main's `load_config`, also on every hot reload),
+so it reads the store rows from `backends_v2` once migrated and renames the facet there
+and in the legacy table together. Discovery caches (`backend_models`/`backend_context`,
+keyed `type:name`) need no migration: facets keep name and type.
+
 ### `admin.py`
 
 The `/ui` console (mounted via `admin.register(app)` +
@@ -3676,6 +3698,10 @@ the /ui origin, so `admin._audio_headers` plays only `audio/*` and turns anythin
 
 Every test file also says this in its own docstring; this is the overview.
 
+- `test_backends_v2_store.py`: host grouping (= `main.backend_host`), facade results
+  identical to the old table, idempotent marker-guarded migration, verbatim encrypted
+  keys, facet moves/deletes, dual-write/rollback copy, `type:name` cache keys, and the
+  NanoGPT identity migration in both orders.
 - `test_arliai.py`: checkpoint pins, client/default precedence, exact pixel boundary,
   real PNG delivery, malformed results and final uncertain SDNext submits.
 - `test_arliai_console.py`: account-specific checkpoint saves, invalid saves preserving

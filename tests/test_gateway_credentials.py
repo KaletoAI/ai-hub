@@ -176,6 +176,17 @@ class GatewayCredentials(unittest.TestCase):
                 if tag == "select":
                     self.select = None
 
+        # Hermetic store: the editor also reads store backends; an un-init()ed store
+        # would open whatever store.db sits in the cwd (or create an empty one there).
+        saved = (main.store._DB_PATH, main.store._active, main.store._MASTER_KEY)
+        tmp = tempfile.TemporaryDirectory()
+
+        def restore():
+            main.store._DB_PATH, main.store._active, main.store._MASTER_KEY = saved
+            tmp.cleanup()
+        self.addCleanup(restore)
+        main.store._MASTER_KEY = os.urandom(32)
+        main.store.init(os.path.join(tmp.name, "store.db"))
         response = asyncio.run(main.admin._backends_view({"edit": "anthropic:seat"}))
         fields = Fields()
         fields.feed(response.body.decode())
