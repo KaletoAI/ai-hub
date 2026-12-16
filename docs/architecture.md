@@ -1111,7 +1111,12 @@ without controller/plan is not ready and returns an explanatory 503; blank `volu
 retains ungated M1 behavior. RunPod ids participate in the shared ComfyUI alias
 needs/signature helpers. Console snapshots omit catalog and job-item URLs.
 
-**Console.** Backends → RunPod volumes follows Managed hosts, with cached cards,
+**Console.** Since backends v2 phase 5b a volume shows in the tab of the RunPod facet
+that uses it (`_runpod_volume_block`: the card, live, and its form under
+`data-live-skip` with hidden `bid`, so every volume action comes back to that tab —
+`_vol_back`; no volume → the create form); a volume no backend uses is named above the
+backend table and opens alone (`?vol=<name>`). Removing a facet never deletes or
+changes its volume. Cached cards,
 checklist, referencing-backend links, sync table/source badges, transfer progress,
 fetch id, provisioned/used size, monthly cost and cumulative sync cost. The editor
 shows the configured start size, read-only once created; the ceiling may never fall
@@ -1554,7 +1559,12 @@ backend by its URL. `migrate_backends_v2` (run by `init`) copies
 verbatim (nothing decrypted, so a wrong `secret.key` cannot lose one). The old table
 stays as the ROLLBACK copy: while `_DUAL_WRITE_LEGACY` is on, every facade write
 applies the same change to it in the same transaction, so the previous code version
-finds current data — remove after acceptance. Rollback caveat: edits the OLD code makes
+finds current data — remove after acceptance. A facet whose url is stored BLANK (derived
+since phase 5) goes into the legacy table with the url its row's address derives
+(`_legacy_copy` → `derive_facet_url`; the old code needs a real url on every row), and
+`set_backend_host_fields` with an `address` change (and `move_facet`) rewrites the
+legacy copies of that row's blank-url facets; backends_v2 keeps the blank
+(`test_backends_tabs_5b.LegacyCopyFillsTheDerivedUrl`). Rollback caveat: edits the OLD code makes
 after a rollback are not seen by v2 when rolling forward (the marker is already set).
 Host-level keys on a row (`store.HOST_FIELDS`): `max_concurrent`, `parallel_facets`,
 `discovery_interval_s` (phase 3, under Concurrency/busy below), and since phase 4
@@ -1658,8 +1668,8 @@ form it CLEARED every restart-only override). **Models** (`_srv_models_body`, si
 2026-10-01 — the operator's question was whether the LAN source is Thunder-specific; it
 is not): what the model sync of EVERY managed host of every provider reads — the ONE
 LAN model source (`_modelsrc_block`) and the model-sync catalog (`_catalog_editor`),
-moved unchanged from the Backends tab, whose Managed hosts section keeps per-host things
-only and points here with one muted line (`_MHOST_MODELS`). Their routes STAYED under
+moved unchanged from the Backends tab, whose Managed host tab (phase 5b; before it the
+Managed hosts section) keeps per-host things only and points here with one muted line (`_MHOST_MODELS`). Their routes STAYED under
 `/ui/hosts/managed/` (`catalog`, `modelsrc-scan|pin|list|host` — bookmarks and scripts
 keep working, nothing was removed); only the answers moved: `_models_msg` redirects to
 `?sub=models&msg=…` (shown as a neutral hint there — a refusal like "host key not
@@ -1831,7 +1841,7 @@ never append a hint inside the control;
 colours come from the `:root` palette in `_CSS` (`var(--muted)` …), boxed pickers use
 `.box`; a sortable cell whose text is not the quantity carries `data-sv` (raw value),
 and `_SORT_JS`'s `num()` reads the console's units (`102 ms`, `1.2 s`, `5m`, `$`).
-**Backends console (backends v2 phase 5a).** Left: ONE table of backend ROWS
+**Backends console (backends v2 phase 5a/5b).** Left: ONE table of backend ROWS
 (`_backends_table`: name + muted label | address | facets), rows keyed
 `data-k="brow-<row>"`, NO button or form in it — a row is selected by a plain GET link
 (`?b=<row>`) on the name that CSS stretches over the row (`a.rowlink::after`), the facet
@@ -1840,32 +1850,50 @@ facet is a coloured dot + short type label (`_facet_symbol`), its colour decided
 place, `facet_state(summary)` → `ok`|`bad`|`off`|`warn` + reason: transitional states
 first (draining, a power action running/starting, off/hung/held by the power control,
 executor stuck, quarantined), then off = not enabled, bad = enabled but not healthy;
-the tooltip holds the reason + `_facet_facts` (the old list's sub-line). Under the
-table: Managed hosts, RunPod volumes and the scan panel, unchanged; the old
-"Hosts · GPU policy" panel is gone. Right: the open backend (`_backend_detail`) — tab
-bar `#btabs` with General, one tab per facet (key `f:<type>:<name>`, caption = type
-label, plus the routing name when the row has two of that type or it differs from the
-row) and a `+` (`/ui/backends/facet-add`, POST) — each tab ITS OWN form inside a
-`data-live-skip` subtree, the status blocks (`_facet_status`: badges, routing, the
-drain/cancel/bring-online actions — respecting the power lock —, restart ComfyUI,
-RunPod probe, `_power_line`) and the facets table outside it and keyed. The page is
-live when the old list was (draining 4 s, scan 2 s, busy 3 s) AND while a backend is
-open (5 s); refused saves and the new-backend/managed-host editors are static. The
+the tooltip holds the reason + `_facet_facts` (the old list's sub-line). A managed
+host's row shows the HOST first (`_host_symbol`: ■ host), its colour from ONE pure
+rule, `host_state(view)`: failed or undriven (`host_error`) bad, any op in flight warn
+(a Start is still `off` until its create), off off, syncing/ready ok, every other
+phase warn; tooltip = the phase (+ op). Under the table ONLY the scan panel (phase 5b:
+the Managed hosts and RunPod volumes sections are gone, and with them every card
+outside a backend); above it one line per managed host no row is linked to
+(`mhost-unlinked-<n>`) and per RunPod volume no backend uses (`vol-unused-<n>`) —
+both may bill — each opening its card alone (`?mhost=<name>`, `?vol=<name>`, live,
+the form under `data-live-skip`). Right: the open backend (`_backend_detail`) — tab
+bar `#btabs` with General, **Managed host** (key `managed`, when the row has
+`managed`), **Power** (key `power`, when `_power_facets` is not empty), one tab per
+facet (key `f:<type>:<name>`, caption = type label, plus the routing name when the row
+has two of that type or it differs from the row) and a `+` (`/ui/backends/facet-add`,
+POST; on a managed row "+ service" offering comfyui/openai only) — each tab ITS OWN
+form inside a `data-live-skip` subtree, the status blocks (`_facet_status`: badges,
+routing, the drain/cancel/bring-online actions — respecting the power lock —, restart
+ComfyUI, RunPod probe) and the facets table outside it and keyed. A RunPod facet's tab
+carries, below its form, its volume (`_runpod_volume_block`: the volume's card, live,
+and its own form, `/ui/volumes/save` with hidden `bid`; no volume → "Create a volume",
+used once chosen in the facet's `volume` select). Volume actions come back to that
+tab (`_vol_back`); removing the facet never touches the volume. The page is live when
+the old list was (draining 4 s, scan 2 s, host/volume/power busy or probing 3 s) AND
+while a backend or a standalone card is open (5 s); refused saves and the
+new-backend/managed-host editors are static. The
 General form posts `/ui/backends/host-save2` (`backend_host_save2`: rename via
 `store.rename_backend_host`, refused for a managed host's row; address, label,
 `max_concurrent`, `discovery_interval_s`, `parallel_facets` — absent = on; the four GPU
 flags only with a ComfyUI facet; blank number = unset). A facet form posts
 `/ui/backends/save` with hidden `orig`, `host_row` and `groups` — the FIELD GROUPS it
 renders (`_facet_groups`: core, models; llm + sampling for OpenAI-compatible and the
-dynamic-catalog accounts; comfy; cloud; arliai; runpod; anthropic; power when the facet
-has `power_ssh` or is a local ComfyUI; never `managed` in this phase). `backend_save`
-reads ONLY the posted groups (`_posted_groups`; none posted = every group, the legacy
-full-form contract) — a group it does not post keeps every stored value, its type
+dynamic-catalog accounts; comfy; cloud; arliai; runpod; anthropic; `managed` on a facet
+attached to a managed host — hidden `host_managed`, the remote port, for openai
+svc_setup/svc_start/svc_health; never `power`: since phase 5b the power fields are the
+Power tab's). `backend_save` reads ONLY the posted groups (`_posted_groups`; none
+posted = every group, power included — the legacy full-form contract; an explicit list
+never carries `power`) — a group it does not post keeps every stored value, its type
 clean-up included, because an absent field reads as CLEARED. The URL field shows ''
 with the derived default as grey placeholder (`store.derive_facet_url`) when the stored
 url is blank or equal to it; Save stores "" there and refuses a blank url where no
 default exists. "+ New" (`/ui/backends/host-new`: name, address, an optional first
-type) and `+` create a DISABLED facet (`_add_facet`) named the row, else
+type; its kind bar `_new_kind_bar` offers "Managed host (rented GPU)" → `?mhost_new=1`)
+and `+` create a DISABLED facet (`_add_facet`; on a managed row `_add_managed_facet`,
+see Managed hosts → Console) named the row, else
 `<row>-<type>`, then `-2`, … — unique per (name, type) and per (name, generation kind)
 (`_free_facet_name`); a vendor type on an empty address sets the vendor's host as
 address. "Delete backend" (`/ui/backends/host-delete`) only for a row without facets
@@ -2231,14 +2259,24 @@ banner needs state `off` AND `safe`.
 **Console**: `gateway_info`/`/health` carry `power` per configured backend
 (`power_info`: state, message, waiting counts, summary, the running action and the
 `_power_ready` refusal — memory plus two small files, no network) and the three config
-fields (the config backend's editor falls back to that summary). `admin._power_line`
-renders the row's line (state chip, the banners, the count, buttons POSTing
-`/ui/backends/power?do=off|on|status|cancel`, or the refusal instead of a dead button),
-keyed `data-k="pwr-<bid>"`; the Backends tab is live (3 s) while an action runs or a
-backend is `starting`. `admin._power_section` is the form block (fields, public key,
-the `authorized_keys` line with a copy button, Fetch/Confirm host key, Generate key —
-`/ui/backends/power-key|power-scan|power-pin`, all in `_POST_ACTIONS`).
-`test_power_control.py`.
+fields (the config backend's editor falls back to that summary). Since backends v2
+phase 5b the backend's **Power tab** (`admin._power_tab`; shown for a row with a facet
+whose effective url is LAN — `adapters.is_lan_url` — and that is not attached to a
+managed host, or that already carries `power_ssh`: `_power_facets`) holds it all:
+live, `admin._power_line` of the power-carrying facet (state chip, the banners, the
+count, buttons POSTing `/ui/backends/power?do=off|on|status|cancel`, or the refusal
+instead of a dead button, keyed `data-k="pwr-<bid>"`) and `_power_keys_block` (public
+key, the `authorized_keys` line with a copy button, Fetch/Confirm host key, Generate key
+— `/ui/backends/power-key|power-scan|power-pin`, all in `_POST_ACTIONS`); under
+`data-live-skip` ONE form, `/ui/backends/power-save` (`backend_power_save`): the facet
+select (the carrier preselected) + power ssh / port / script, validated by
+`_apply_power_fields` — the same function the legacy full-field `backend_save` uses.
+The settings stay ON that facet (state, keys and pins are keyed by its backend id); a
+second facet is refused while another carries `power_ssh` (clear it first — keys never
+move silently). Every power action redirects to `?b=<row>&tab=power`; the Backends tab
+is live (3 s) while an action runs or a backend is `starting`. A facet tab no longer
+renders or posts the power fields. `test_power_control.py`,
+`test_backends_tabs_5b.py`.
 
 ### Managed hosts
 
@@ -3007,18 +3045,28 @@ nothing) and `hf-cache/` must be a real directory in the share. `test_modelsrc_s
 `test_thunder_scripts.py`.
 Console side (`admin.py`, routes under `/ui/hosts/managed/*` — Ruling M1: the concept
 in the URL, no provider name; the host travels as field/query `host`, a service as
-`bid`): the Backends tab's **Managed hosts** section (`_managed_hosts_section`,
-`data-sk="mhosts"`, below the backend list) with "+ Managed host" → the host form
-(`_managed_host_form`, `?mhost_new=1` / `?mhost=<name>`: name + **Provider** select
+`bid`): since backends v2 phase 5b a managed host lives on ITS backend row's
+**Managed host** tab (`_managed_tab`, key `managed`; the row found by its `managed`
+link — `_mhost_row`, never by name; the old `_managed_hosts_section` under the table is
+gone): live (`data-k="mtab-<row>"`) the guide, the Models pointer, the host's card and
+the orphaned snapshots; under `data-live-skip` (`mform-<row>`) its settings form. "+ New"
+→ "Managed host (rented GPU)" → the host form (`_managed_host_form`, `?mhost_new=1`;
+`?mhost=<name>` of a linked host opens its row's tab, of an unlinked one its card +
+form alone: name + **Provider** select
 from `hostapi.PROVIDERS`, then the provider's OWN `OPTION_FIELDS` as `opt__<key>` — a
 hand-kept copy drifts, which is exactly how the old `_THUNDER_*` constants had to be
 pinned by a test; a new Thunder host's nodes pre-filled from the default list; an
-existing host has no name field and a fixed provider; NO token field). The section
-is ALWAYS rendered (token → host is the setup order): the 4-step guide
+existing host has no name field and a fixed provider; NO token field). The tab
+shows: the 4-step guide
 (`_MHOST_GUIDE`, step 1 a link to `/ui/server?sub=keys` — the provider tokens and the
 HF token live in Server → API Keys since 2026-10-01, see the admin.py paragraph),
 the pointer line to Server → Models (`_MHOST_MODELS` — the LAN block and the catalog
-live there since 2026-10-01, see the admin.py paragraph), "+ Managed host", the cards. The host form opens with "AI-Hub rents the machine itself …
+live there since 2026-10-01, see the admin.py paragraph), the card. Every
+`/ui/hosts/managed/*` host action (save, delete, start, stop, forget, restart-service,
+resetup, sync, delete-unknown) answers with `_mhost_back` → `?b=<row>&tab=managed&msg=`
+(the plain page when no row is linked); a new host's Save lands on its new row's tab;
+Delete answers on the row's General tab — the row STAYS as a normal backend
+(`set_managed_host(name, None)` unlinks it), and its confirmation says so. The host form opens with "AI-Hub rents the machine itself …
 Do not create an instance in the <NAME> console", pre-fills a new host's name from
 `main.suggest_host_name` (hint: a label inside AI-Hub only) and puts the options under a
 "What to rent at Start" heading; `managed_host_save` hands the typed options to
@@ -3036,12 +3084,18 @@ Restart / Re-run setup carrying the BACKEND id, rendered only while the host run
 with no op, mirroring the controller's refusals — `not_attachable` lines, the model
 sync, the log ring); while startable, the `checklist` (✓ / ✗ / – optional; a missing
 item with a `key` links to where it is set up — `_CHECK_LINKS`: token → Server → API
-Keys, lan → Server → Models) above the service table, two GET links `+ ComfyUI on this host` (no ComfyUI attached yet) /
-`+ OpenAI-compatible service on this host` → `/ui/backends?new=1&type=…&host=<_q>`,
-which since backends v2 phase 5a opens that host's backend row with a note that a
-service on a managed host is added on its managed-host tab (next phase) — nothing is
-written, and no editor that could save a half-attached facet is offered (`_host_prefill`
-and the attach fields are gone; an unknown host = the plain table); Start rendered `disabled` with the first
+Keys, lan → Server → Models) above the service table, two POST buttons `+ ComfyUI on this host` (no ComfyUI attached yet) /
+`+ OpenAI-compatible service on this host` → `/ui/backends/facet-add?b=<row>&type=…`
+(only on a card that has a row): `_add_managed_facet` creates the service as a
+DISABLED facet ATTACHED to the host — `host` = the managed name, `remote_port` = the
+type's default (the next free one when another service on that host holds it), the
+tunnel's local port from `_assign_local_port`, url = its end, the managed ComfyUI dirs —
+with `_managed_host_problems`' refusals (one ComfyUI per host, a port or file-name slug
+in use, no service profile, a config backend) answered on the managed tab, nothing
+written; a command service's start command is then set in its facet tab (the
+`managed` field group: remote port, svc_setup/svc_start/svc_health; a Save without that
+group keeps the attachment). Old `?new=1&type=…&host=<name>` links open the row's
+managed tab; Start rendered `disabled` with the first
 `start_blockers` item as title plus a `-startwhy` line — cosmetic, the handler and
 `start()` still refuse; foreign instances say "not managed by AI-Hub — billing $/h; if
 you created it by hand, delete it in the <NAME> console" (no button); Start hidden for
@@ -4095,6 +4149,17 @@ tab) is unreachable, and a redirect's tab must win once and only once. It derive
 group's keys from `backend_save` by AST — every group's reads sit in their own `if
 "<group>" in G` block — so a field added there and forgotten in the form fails the
 test, not production);
+`test_backends_tabs_5b.py` (phase 5b: the `host_state` truth table; the Power tab only
+where there is hardware, the power settings saved on the chosen facet only — validated,
+a second facet refused until the first is cleared, a facet Save never clearing them, the
+legacy full POST still saving them —, every power action back on `tab=power`; the
+managed tab (card live, form skipped, the host symbol), every `/ui/hosts/managed/*` host
+action POST-only, CSRF-checked and back on the tab of the row its `managed` link names,
+Delete leaving the row, "+ New" → managed host → its row's tab; an attached facet's
+ports/url/refusals and the `managed` group's round trip; the volume block in the RunPod
+tab, its actions back there, a removed facet never touching its volume; nothing but the
+scan panel under the table, unlinked hosts / unused volumes named above it; every live
+condition; the legacy copy's derived url);
 `test_backends_console.py` (the backends v2 phase-5a console: the `facet_state` truth
 table, the table without buttons/forms, forms under `data-live-skip` on a live page,
 the General save — each field, blank = unset, rename, managed rename refused, GPU
@@ -4524,14 +4589,14 @@ execution, and a `list` that drops the HF cache's snapshot links makes a synced 
 look complete while every HF loader re-downloads);
 `test_hosts_ui.py` (the console half: the provider-token and HF-token rows — now on
 Server → API Keys — never rendered, blank keeping and the box clearing it, POST-only,
-gone from the Backends tab, and the section and guide (step 1 linking to the keys tab)
-there with no host at all, the checklist's missing token linking there; the LAN block
+gone from the Backends tab, and the guide (step 1 linking to the keys tab) on a host's
+Managed host tab, "+ New" offering the first host, the checklist's missing token linking there; the LAN block
 and the catalog on Server → Models (also with no host), gone from the Backends tab
 (one pointer line), every one of their actions answering there — redirect, 400 as typed,
 the 405 page's way back — and the checklist's unusable LAN source linking there; the host form without a token field, its "AI-Hub rents the
 machine itself" intro, "What to rent at Start" and the suggested name; the card's
 checklist, a disabled Start naming the controller's first blocker, the `+ … on this
-host` links and the backend form they open, foreign instances named as hand-made; its
+host` POST buttons (phase 5b), foreign instances named as hand-made; its
 options taken from the
 provider's OWN `OPTION_FIELDS` — a hand-kept copy offers a GPU the provider refuses at
 the start — and a refused Save a 400 with the form as typed and nothing stored; a new

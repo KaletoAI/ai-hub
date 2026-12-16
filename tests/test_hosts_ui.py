@@ -204,6 +204,13 @@ class _Base(unittest.TestCase):
         return asyncio.run(admin.backend_save(_Req(form)))
 
     def page(self, qp=None) -> str:
+        """The Backends page. Without 'qp': the cards of every managed host in
+        self.views — since backends v2 phase 5b a card lives on its host's backend
+        (Managed host tab), or alone (?mhost=<name>) for a host no row is linked to,
+        as here; the pages are joined."""
+        if qp is None and self.views:
+            return "\n".join(asyncio.run(admin._backends_view({"mhost": n})).body.decode()
+                             for n in sorted(self.views))
         r = asyncio.run(admin._backends_view(qp or {}))
         return r.body.decode()
 
@@ -389,11 +396,13 @@ class ManagedSave(_Base):
 
 
 class ManagedForm(_Base):
-    """A facet attached to a managed host, in its tab (backends v2 phase 5a): the
-    attachment — host, remote/local port, the service fields — is NOT rendered, and the
-    form does not post the 'managed' field group, so a Save keeps all of it as stored
-    (pinned in test_backends_console). The url is the tunnel end: readonly, never
-    disabled (a disabled input is not submitted, and an absent field reads as cleared)."""
+    """A facet attached to a managed host, in its tab (backends v2 phase 5b): the form
+    carries the 'managed' field group — the host as HIDDEN host_managed (no detach from
+    here), the remote port and, for a command service, its setup/start/health — so they
+    can be edited again; the local port is never a field (assigned, stable). A form
+    without the group still keeps the attachment (pinned in test_backends_console). The
+    url is the tunnel end: readonly, never disabled (a disabled input is not submitted,
+    and an absent field reads as cleared)."""
 
     def setUp(self):
         super().setUp()
@@ -410,13 +419,20 @@ class ManagedForm(_Base):
     def form(self, b) -> str:
         return admin._facet_form(b, {"name": "vm1", "address": ""})
 
-    def test_attachment_fields_are_not_rendered_nor_posted(self):
+    def test_service_fields_are_rendered_in_the_managed_group(self):
         html = self.form(self._b(svc_setup="apt-get install -y x", svc_health="/health"))
-        for k in ("host", "host_managed", "remote_port", "local_port", "svc_setup",
-                  "svc_start", "svc_health"):
+        self.assertRegex(html, r'<input type="hidden" name="host_managed" value="vm1">')
+        for k in ("remote_port", "svc_setup", "svc_start", "svc_health"):
+            self.assertIn(f'name="{k}"', html, k)
+        for k in ("host", "local_port"):                  # no detach, no port to type
             self.assertNotIn(f'name="{k}"', html, k)
+        self.assertIn("apt-get install -y x", html)
         groups = re.search(r'name="groups" value="([^"]*)"', html).group(1).split()
-        self.assertNotIn("managed", groups)
+        self.assertIn("managed", groups)
+        # a ComfyUI service: the port, no command fields
+        c = self.form(self._b(name="c", type="comfyui", remote_port=8188))
+        self.assertIn('name="remote_port"', c)
+        self.assertNotIn('name="svc_start"', c)
 
     def test_url_readonly_not_disabled_with_a_hint(self):
         html = self.form(self._b())
@@ -558,10 +574,17 @@ class Panel(_Base):
         for m in re.finditer(r'<form action="/ui/backends/(save|host-save2)"', html):
             before = html[:m.start()]
             self.assertGreater(before.rfind("data-live-skip"), before.rfind("</div>"), m.group(0))
-        for qp in ({"new": "1"}, {"mhost": "tc"}, {"mhost_new": "1"}):
+        for qp in ({"new": "1"}, {"mhost_new": "1"}):
             html = self.page(qp)
             self.assertIn("<main>", html, qp)
             self.assertNotIn("<main data-live", html, qp)
+        # a host's card (alone here: no row is linked to it) is live, its form is not
+        # morphed (phase 5b)
+        html = self.page({"mhost": "tc"})
+        self.assertIn("<main data-live", html)
+        m = re.search(r'<form action="/ui/hosts/managed/save"', html)
+        before = html[:m.start()]
+        self.assertGreater(before.rfind("data-live-skip"), before.rfind("</div>"))
         self.assertIn('<main data-live="3">', self.page())
 
     def test_refused_save_is_never_live(self):
@@ -1865,12 +1888,14 @@ class HostForm(_Base):
         return re.findall(r'<(?:input|select|textarea)[^>]*\bname="([^"]+)"', form)
 
     def test_add_button_in_the_hosts_area(self):
-        html = self.page()
+        # backends v2 phase 5b: "+ New" offers the choice — a backend, or a managed host
+        html = self.page({"new": "1"})
         self.assertIn('href="/ui/backends?mhost_new=1"', html)
-        self.assertIn("+ Managed host", html)
-        # the button is there with no managed host at all (how else to make the first)
+        self.assertIn("Managed host (rented GPU)", html)
+        # the choice is there with no managed host at all (how else to make the first)
         self.views = {}
-        self.assertIn('href="/ui/backends?mhost_new=1"', self.page())
+        self.assertIn('href="/ui/backends?mhost_new=1"', self.page({"new": "1"}))
+        self.assertIn('href="/ui/backends?new=1"', self.page({"mhost_new": "1"}))
 
     def test_new_form_renders_the_providers_option_fields(self):
         import hostapi
@@ -2109,7 +2134,8 @@ class HostDelete(Actions):
         # "listed as foreign": with the LAST host gone nothing lists them any more
         conf = html_mod.unescape(re.search(r'data-confirm="([^"]*)"', m.group(0)).group(1))
         self.assertEqual(conf, "Delete the managed host tc? Its state goes; its READY "
-                               "snapshots bill on at Thunder Compute until deleted by hand.")
+                               "snapshots bill on at Thunder Compute until deleted by hand. "
+                               "The backend tc stays as a normal backend.")
         r = self.delete("tc")
         self.assertIn("deleted", parse_qs(urlparse(r.headers["location"]).query)["msg"][0])
         self.assertEqual(self.deleted_hosts, ["tc"])
@@ -2279,7 +2305,10 @@ class HostsPanel(_Base):
             self.assertIn("managed", tr.group(0))
         self.assertIn("OpenAI", re.search(r'data-k="brow-vm2">.*?</tr>', table, re.S).group(0))
         self.assertIn("no facets", re.search(r'data-k="brow-vm3">.*?</tr>', table, re.S).group(0))
-        self.assertIn('href="/ui/backends?mhost=vm2"', html)        # the card's Settings
+        # the host itself is a symbol before its facets; its card is the row's tab
+        self.assertIn("managed host vm2", re.search(r'data-k="brow-vm2">.*?</tr>', table,
+                                                    re.S).group(0))
+        self.assertIn('data-btab="managed"', self.page({"b": "vm3"}))
 
 
 # ── the setup flow (operator test 2026-09-30): token once per provider, a form that
@@ -2287,8 +2316,8 @@ class HostsPanel(_Base):
 #    the card, hand-made instances named as such ─────────────────────────────────────
 
 GUIDE = ("<a href='/ui/server?sub=keys'>1. Enter the provider's API token (Server → "
-         "API Keys)</a> · 2. + Managed host (what to rent) · "
-         "3. Add a backend on the host's card · 4. Start")
+         "API Keys)</a> · 2. + New → managed host (what to rent) · "
+         "3. Add a service on the host's card (or + service) · 4. Start")
 
 
 class ProviderTokenUI(Actions):
@@ -2419,18 +2448,25 @@ class SectionAlwaysThere(_Base):
         self.addCleanup(setattr, admin, "_modelsrc_view", admin._modelsrc_view)
         admin._modelsrc_view = lambda: {"host": "", "problem": "not configured",
                                          "public_key": "", "pinned": False}
-        html = self.page()
-        sec = html[html.index('data-sk="mhosts"'):]
+        # backends v2 phase 5b: no managed-hosts section under the table any more; the
+        # first host is made from "+ New" → "Managed host (rented GPU)"
+        self.assertNotIn('data-sk="mhosts"', self.page())
+        self.assertIn('href="/ui/backends?mhost_new=1"', self.page({"new": "1"}))
+        # the guide and the Models pointer: on the host's Managed host tab
+        store.set_managed_host("tc", {"provider": "thunder", "options": {}})
+        self.views = {"tc": _view()}
+        html = self.page({"b": "tc"})
+        sec = html[html.index('data-btab="managed"'):]
         self.assertIn(GUIDE, sec)
         self.assertNotIn("ptoken", sec)                   # the token rows moved away
-        self.assertIn('href="/ui/backends?mhost_new=1"', sec)
         self.assertNotIn('data-k="hosts-modelsrc"', sec)  # moved to Server → Models
         self.assertNotIn("/ui/hosts/managed/catalog", sec)
         self.assertNotIn("/ui/hosts/managed/modelsrc", sec)
         self.assertIn('<p class="muted" data-k="hosts-models">LAN model source and model '
                       'catalog: <a href="/ui/server?sub=models">Server → Models</a></p>', sec)
-        # order: the guide, then the "+ Managed host" button
-        self.assertLess(sec.index(GUIDE), sec.index("mhost_new=1"))
+        # order: the guide, then the host's card
+        self.assertLess(sec.index(GUIDE), sec.index('data-k="host-tc"'))
+        self.views = {}
         # the Models tab renders both with no managed host at all
         m = self.models_page()
         self.assertIn('data-k="hosts-modelsrc"', m)
@@ -2650,49 +2686,54 @@ class CardChecklist(_Base):
 
 
 class CardAddBackend(_Base):
-    """"+ ComfyUI on this host" / "+ OpenAI-compatible service on this host": GET links to
-    the new-backend form, pre-filled — never actions."""
+    """"+ ComfyUI on this host" / "+ OpenAI-compatible service on this host" (backends v2
+    phase 5b): POST buttons on the card that add an ATTACHED facet to the host's backend
+    row (/ui/backends/facet-add, _add_managed_facet) — never GET links (a prefetch would
+    write), and not offered on a card no backend row is linked to (nowhere to add to)."""
 
-    def test_links_on_the_card(self):
-        self.views = {"tc": _view()}
-        html = self.page()
-        self.assertIn('<a class="btn secondary sm" href="/ui/backends?new=1&amp;type=comfyui'
-                      '&amp;host=tc"', html)
-        self.assertIn('href="/ui/backends?new=1&amp;type=openai&amp;host=tc"', html)
+    def test_buttons_on_the_card(self):
+        html = admin._host_card("tc", _view(), row="tc")
+        self.assertIn('formaction="/ui/backends/facet-add?b=tc&amp;type=comfyui"', html)
+        self.assertIn('formaction="/ui/backends/facet-add?b=tc&amp;type=openai"', html)
+        self.assertTrue(admin._is_post_action("/ui/backends/facet-add?b=tc&type=openai"))
         self.assertIn("+ ComfyUI on this host", html)
         self.assertIn("+ OpenAI-compatible service on this host", html)
-        # a ComfyUI is attached: one per host, no second link
-        self.views = {"tc": _view(services=_svcs())}
-        html = self.page()
-        self.assertNotIn("type=comfyui&amp;host=tc", html)
-        self.assertIn("type=openai&amp;host=tc", html)
+        self.assertNotIn("/ui/backends?new=1", html)
+        # a ComfyUI is attached: one per host, no second button
+        html = admin._host_card("tc", _view(services=_svcs()), row="tc")
+        self.assertNotIn("type=comfyui", html)
+        self.assertIn("type=openai", html)
+        # no row: nothing to add to
+        html = admin._host_card("tc", _view())
+        self.assertNotIn("facet-add", html)
 
-    def test_host_value_goes_through_q(self):
-        html = admin._host_card("a b&c", _view(name="a b&c"))
-        self.assertIn("type=openai&amp;host=a%20b%26c", html)
+    def test_row_value_goes_through_q(self):
+        html = admin._host_card("a b&c", _view(name="a b&c"), row="a b&c")
+        self.assertIn("facet-add?b=a%20b%26c&amp;type=openai", html)
 
 
 class BackendPrefillFromHost(_Base):
-    """The managed-host card's "+ … on this host" links (GET ?new=1&type=&host=): the
-    phase-5a console cannot attach a service yet (the managed-host tab comes next), so the
-    link opens that host's backend and SAYS so — never an editor that would save a
-    half-attached facet, and never a write (a GET)."""
+    """An old card link (GET ?new=1&type=&host=<managed host>, a bookmark): since backends
+    v2 phase 5b it opens that host's backend on its Managed host tab (where its services
+    are added) — never an editor that would save a half-attached facet, and never a
+    write (a GET)."""
 
     def setUp(self):
         super().setUp()
         store.set_managed_host("tc", {"provider": "thunder", "options": {}})
 
-    def test_card_link_opens_the_hosts_backend_and_says_why(self):
+    def test_card_link_opens_the_hosts_backend_on_its_managed_tab(self):
         before = store.list_backends()
         html = self.page({"new": "1", "type": "comfyui", "host": "tc"})
-        self.assertIn("cannot be added here yet", html)
+        self.assertIn('data-tab-init="managed"', html)
         self.assertRegex(html, r'<tr class="brow sel" data-k="brow-tc">')
         self.assertNotIn('action="/ui/backends/host-new"', html)
         self.assertEqual(store.list_backends(), before)
+        self.assertIn('data-tab-init="managed"', self.page({"mhost": "tc"}))
 
     def test_unknown_host_is_ignored(self):
         html = self.page({"new": "1", "type": "comfyui", "host": "nope"})
-        self.assertNotIn("cannot be added here yet", html)
+        self.assertNotIn('data-tab-init="managed"', html)
         self.assertNotIn('class="brow sel"', html)
 
 

@@ -125,9 +125,23 @@ def _reads(node) -> set:
     return keys
 
 
+def _helper_reads(node) -> set:
+    """The form keys read by an admin helper a group block hands the form to —
+    '_apply_power_fields(f, b)' (one implementation for the facet Save and the Power
+    tab's own Save)."""
+    keys: set = set()
+    for n in ast.walk(node):
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                and n.args and isinstance(n.args[0], ast.Name) and n.args[0].id == "f"
+                and callable(getattr(admin, n.func.id, None))):
+            keys |= _reads(ast.parse(textwrap.dedent(
+                inspect.getsource(getattr(admin, n.func.id)))))
+    return keys
+
+
 def _save_groups() -> dict:
-    """group → the form keys backend_save reads for it; 'core' = read outside every
-    group block."""
+    """group → the form keys backend_save reads for it (also through a helper it hands
+    the form to); 'core' = read outside every group block."""
     tree = ast.parse(textwrap.dedent(inspect.getsource(admin.backend_save)))
     fn = tree.body[0]
     out: dict = {}
@@ -136,7 +150,7 @@ def _save_groups() -> dict:
         if isinstance(n, ast.If) and _group_of(n.test):
             ks = set()
             for st in n.body:
-                ks |= _reads(st)
+                ks |= _reads(st) | _helper_reads(st)
             out.setdefault(_group_of(n.test), set()).update(ks)
             grouped |= ks
     out["core"] = _reads(fn) - grouped
@@ -222,13 +236,15 @@ class EveryCarriedFieldRenderedOnce(unittest.TestCase):
         html = _render("comfyui")
         self.assertIn("healthy with no", html)          # the failure mode worth naming
 
-    def test_power_group_where_set_or_on_a_local_comfyui(self):
-        self.assertIn("power", _groups_posted(admin._facet_form(
-            {"name": "c", "type": "comfyui", "url": "http://x:8188"}, ROW)))
-        self.assertNotIn("power", _groups_posted(admin._facet_form(
-            {"name": "o", "type": "openai", "url": "http://x:8080"}, ROW)))
-        self.assertIn("power", _groups_posted(admin._facet_form(
-            {"name": "o", "type": "openai", "url": "http://x:8080", "power_ssh": "r@h"}, ROW)))
+    def test_power_group_is_never_on_a_facet_form(self):
+        # backends v2 phase 5b: the power fields live on the backend's Power tab (their
+        # own form, /ui/backends/power-save) — a facet form neither renders nor posts
+        # them, so a facet Save never clears what that tab set
+        for fac in ({"name": "c", "type": "comfyui", "url": "http://x:8188"},
+                    {"name": "o", "type": "openai", "url": "http://x:8080", "power_ssh": "r@h"}):
+            html = admin._facet_form(fac, ROW)
+            self.assertNotIn("power", _groups_posted(html))
+            self.assertNotIn('name="power_ssh"', html)
 
 
 class FilterBadge(unittest.TestCase):
@@ -355,7 +371,8 @@ class DetailTabs(_StoreCase):
         p = _Tabs(self._detail())
         self.assertEqual(sorted(p.tabs), sorted(p.panes))
         self.assertEqual(len(p.tabs), len(set(p.tabs)))
-        self.assertEqual(sorted(p.tabs), sorted(["general", "f:anthropic:box",
+        # a LAN box: its Power tab too (backends v2 phase 5b)
+        self.assertEqual(sorted(p.tabs), sorted(["general", "power", "f:anthropic:box",
                                                  "f:comfyui:box", "f:openai:box"]))
 
     def test_general_is_the_pane_the_server_renders_open(self):

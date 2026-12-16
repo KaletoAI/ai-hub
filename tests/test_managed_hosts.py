@@ -545,7 +545,9 @@ class UnknownProvider(_StoreCase):
         # the Backends tab still renders with it
         import admin
         views = admin._host_views()
-        self.assertIn("unknown provider", admin._managed_hosts_section(views))
+        self.assertIn("pod", dict(views))
+        # (backends v2 phase 5b: the card is on the row's Managed host tab)
+        self.assertIn("unknown provider", admin._managed_tab(store.get_backend_host("pod"), None))
         self.assertIn('data-k="brow-pod"', admin._backends_table(store.list_backend_hosts(), {}, ""))
 
 

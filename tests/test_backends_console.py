@@ -27,6 +27,7 @@ fails SILENTLY when broken:
 Run: python -m unittest tests.test_backends_console -v
 """
 import asyncio
+import html as html_mod
 import os
 import re
 import unittest
@@ -317,6 +318,11 @@ class FacetSaveKeepsTheAttachment(_Console):
                 if a.get("type") == "checkbox" and "checked" not in a:
                     continue
                 data[a["name"]] = a.get("value", "")
+        # a textarea posts its CONTENT (the service fields are textareas since the
+        # 'managed' group is on the tab, phase 5b)
+        for m in re.finditer(r'<textarea[^>]*name="([^"]+)"[^>]*>(.*?)</textarea>', html, re.S):
+            data[m.group(1)] = html_mod.unescape(m.group(2))
+        self.assertIn("managed", data["groups"].split())
         data["models_allow"] = "q*"
         r = self.c.post("/ui/backends/save", data=data, headers=SAME, follow_redirects=False)
         self.assertEqual(r.status_code, 303, r.text[-400:])
@@ -326,11 +332,17 @@ class FacetSaveKeepsTheAttachment(_Console):
             self.assertEqual(b.get(k), v, k)
         self.assertEqual(b["url"], "http://127.0.0.1:18100")   # the tunnel end stays
 
-    def test_power_section_round_trips_through_its_own_group(self):
+    def test_power_fields_round_trip_through_the_power_tab(self):
+        # backends v2 phase 5b: not on the facet form (a facet Save never posts them) —
+        # on the backend's Power tab, preselecting the facet that carries them
         self.facet("g", "comfyui", power_ssh="root@gpu", power_script="/s")
         html = admin._facet_form(store.get_backend("g", "comfyui"), store.get_backend_host("box"))
-        self.assertIn("power", re.search(r'name="groups" value="([^"]*)"', html).group(1).split())
-        self.assertIn('value="root@gpu"', html)
+        self.assertNotIn("power", re.search(r'name="groups" value="([^"]*)"', html).group(1).split())
+        self.assertNotIn("root@gpu", html)
+        tab = admin._backend_detail(store.get_backend_host("box"), {}, "power")
+        self.assertIn('action="/ui/backends/power-save"', tab)
+        self.assertIn('value="root@gpu"', tab)
+        self.assertRegex(tab, r'<option value="comfyui:g" selected>')
 
 
 # ── the derived url ──────────────────────────────────────────────────────────────────
@@ -425,12 +437,19 @@ class FacetAdd(_Console):
         self.assertEqual(store.get_backend_host("acct")["address"], "api.meshy.ai")
         self.assertEqual(store.get_backend("acct", "meshy")["url"], "")
 
-    def test_managed_row_is_refused(self):
+    def test_managed_row_adds_an_attached_service(self):
+        # backends v2 phase 5b: a facet added to a managed host's row is a SERVICE on
+        # that host (host, remote port, tunnel url) — the detail is in ManagedFacetAdd
         store.set_managed_host("vm1", {"provider": "thunder", "options": {}})
         q = self.add("openai", row="vm1")
-        self.assertNotIn("tab", q)
-        self.assertIn("managed", q.get("msg", ""))
-        self.assertIsNone(store.get_backend("vm1", "openai"))
+        self.assertEqual(q.get("tab"), "f:openai:vm1")
+        b = store.get_backend("vm1", "openai")
+        self.assertEqual((b["host"], b["remote_port"], b["enabled"]), ("vm1", 8000, False))
+        # a type with no service profile is refused, nothing written
+        q = self.add("meshy", row="vm1")
+        self.assertEqual(q.get("tab"), "managed")
+        self.assertIn("not added", q.get("msg", ""))
+        self.assertIsNone(store.get_backend("vm1", "meshy"))
 
     def test_new_backend_with_a_first_facet_from_the_scan(self):
         r = self.c.post("/ui/backends/host-new", headers=SAME, follow_redirects=False, data={

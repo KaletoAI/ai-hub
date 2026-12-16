@@ -1738,8 +1738,11 @@ Blank `volume` keeps the ungated Serverless behavior.
    id (`user_…`) plus secret (`rps_…`). They are encrypted and never displayed again;
    blank keeps a saved key, clear removes it. The account key also backs a RunPod
    backend with an empty `api_key`.
-2. **Backends → RunPod volumes → + Volume:** choose a name, S3-capable datacenter,
-   start size and growth ceiling. AI-Hub creates `aihub-<name>` and shows its id.
+2. **Backends → (the RunPod backend) → its RunPod tab → Create a volume** (below the
+   facet's form): choose a name, S3-capable datacenter, start size and growth ceiling.
+   AI-Hub creates `aihub-<name>` and shows its id; the volume's card and form then
+   stay in that tab. A volume no backend uses is named above the backends table.
+   Removing the facet never deletes or changes its volume.
 3. Attach that volume to your Serverless endpoint in RunPod, then select it in the
    backend editor's **RunPod → volume** field. Endpoint/image/template provisioning
    remains manual until M2b; several AI-Hub backends may reference the same volume.
@@ -2157,17 +2160,19 @@ For every attached backend the gateway then:
 - for ComfyUI, copies onto the machine **exactly the model files** the aliases that name
   this backend need — every GB on that disk bills, running or snapshotted.
 
-**Setting one up — four steps** (the order the *Managed hosts* section shows on top):
+**Setting one up — four steps** (the order the host's *Managed host* tab shows on top):
 
 1. **Enter the provider's API token** — the *Thunder Compute API token* row in
    **Server → API Keys** (the guide's step 1 links there). Once per provider: every host
    of that provider uses it.
-2. **+ Managed host** — what to rent (GPU, vCPUs, …). The name is pre-filled
-   (`thunder-1`, `thunder-2`, …) and is a label inside AI-Hub only.
-3. **Add a backend on the host's card** — *+ ComfyUI on this host* /
-   *+ OpenAI-compatible service on this host* — in this version they open the host's
-   backend with a note: attaching a service from the console comes with the managed-host
-   tab (next release).
+2. **+ New → Managed host (rented GPU)** — what to rent (GPU, vCPUs, …). The name is
+   pre-filled (`thunder-1`, `thunder-2`, …) and is a label inside AI-Hub only. Saving
+   opens the host's backend on its **Managed host** tab (card + settings).
+3. **Add a service on the host's card** — *+ ComfyUI on this host* /
+   *+ OpenAI-compatible service on this host* (or the tab bar's *+ service*): the
+   service is created disabled and attached to the host (remote port = the type's
+   default, the tunnel's local port assigned); an OpenAI-compatible service then needs
+   its start command in its own tab.
 4. **Start** — the card's checklist says what is still missing; Start stays disabled,
    naming the reason, until nothing is.
 
@@ -2484,7 +2489,7 @@ candidates change (checked every 5 s), when the LAN source changes, and on *Sync
   `models for <alias> are blocked on <backend>: <reason>`. Meanwhile its schema, image
   slots and LoRA list read empty (the card notes it).
 
-**Catalog.** *Server → Models → Model-sync catalog* (the Managed hosts section of the
+**Catalog.** *Server → Models → Model-sync catalog* (a managed host's tab on the
 Backends tab only points there — it is the gateway's, not one host's):
 one JSON list for every managed host (store setting `modelsync_catalog`), validated as a
 whole on Save — a refused Save comes back with the text as typed and saves nothing.
@@ -2612,7 +2617,7 @@ share root is env `MODELSRC_ROOT` (set in the key's `command=`, see below); shar
 path `<x>` is `models/<x>`, and the Hugging Face cache must be a **real directory**
 `hf-cache/` inside the share (a symlinked one makes `list` fail with exit 1 — it
 would otherwise silently lack the HF half of the share). The LAN card lives in **Server → Models** (one LAN source for every managed host of
-every provider; the Backends tab's Managed hosts section only points there, a host card's
+every provider; a managed host's tab on the Backends tab only points there, a host card's
 checklist links there, and so does the sync table's *waiting for LAN source* badge). The
 share host is set in `modelsrc_host` (field at the end of the LAN card). There is
 **no default**: while it is blank the LAN source is simply not configured (the card
@@ -2769,7 +2774,8 @@ A gateway restart in the middle of an action never re-runs it: the row shows
 
 ### Setting it up
 
-In the backend's form, **Behavior → Power control**:
+In the backend's **Power** tab (shown for a backend with a LAN service that is not on a
+managed host): choose the service whose device is switched, then
 
 | field | meaning |
 |---|---|
@@ -2777,9 +2783,11 @@ In the backend's form, **Behavior → Power control**:
 | `power ssh port` | ssh port, blank = 22 |
 | `power script` | the script's absolute path on that host — **display only**, used to build the `authorized_keys` line below; never sent |
 
-Save. The gateway generates one ed25519 key **per backend** (`power-keys/<name>-<type>.key`
-next to `store.db`; or press *Generate key*) and the form shows its public key and the
-line to install. Append that ONE line to `~user/.ssh/authorized_keys` on the host — a
+Save (the settings are stored on that service; to move power control to another
+service of the same backend, clear `power ssh` on the first and Save, then choose the
+other — its key and pin are that service's own). The gateway generates one ed25519 key
+**per backend** (`power-keys/<name>-<type>.key` next to `store.db`; or press *Generate
+key*) and the tab shows its public key and the line to install. Append that ONE line to `~user/.ssh/authorized_keys` on the host — a
 forced command, so the key can run that script and nothing else:
 
 ```
@@ -2850,7 +2858,7 @@ session cookie is marked `Secure`. Tabs:
 | Tab | What |
 |---|---|
 | **Dashboard** | live per-backend status (a down backend names its cause) + in-flight, a **backend faults · 24h** card, column and panel (see [Backend fault log](#backend-fault-log)), parked calls, media-job counts/recent, recent LLM calls |
-| **Backends** | one table of backends (boxes / accounts: name, address, a coloured dot per service — green ok, red down, grey off, amber draining/power/quarantine; hover for the facts). Click a row to open it on the right: **General** (name, address, label, backend-wide concurrency, discovery interval, whether its services may run at once, and — with a ComfyUI service — the GPU/VRAM flags, see [Hosts & VRAM policy](#hosts--vram-policy)) plus one tab per service (*facet*: its type's own form — url, derived from the address when left blank; credential, never shown again once stored: blank keeps it, *clear* removes it; cost tier, concurrency, model filters, context windows, prices, sampling defaults, the type's settings, power control — with its status line and Drain / Bring online / Restart / Probe above it). **+** adds a service (created disabled), **+ New** a backend; *Delete backend* once it has no services; the **Managed hosts** section below the list adds a rented GPU machine (the setup guide — step 1 links to **Server → API Keys** for the provider token — then **+ Managed host**: name, **Provider**, what to rent) and carries one lifecycle card per host (a what-Start-needs checklist, Start/Stop, *+ ComfyUI / + OpenAI-compatible service on this host*, costs, service table with Restart / Re-run setup, model sync, log) — per-host things only: a line points to **Server → Models** for the LAN model source and the model-sync catalog; attaching a service to a managed host follows with the managed-host tab (see [Managed hosts](#managed-hosts-thunder-compute-runpod-later)) |
+| **Backends** | one table of backends (boxes / accounts: name, address, a coloured dot per service — green ok, red down, grey off, amber draining/power/quarantine; a rented managed host shows a ■ host symbol first — grey off, green running, amber starting/stopping/busy, red failed; hover for the facts). Click a row to open it on the right: **General** (name, address, label, backend-wide concurrency, discovery interval, whether its services may run at once, and — with a ComfyUI service — the GPU/VRAM flags, see [Hosts & VRAM policy](#hosts--vram-policy)), **Managed host** for a rented GPU machine (the setup guide, the lifecycle card — a what-Start-needs checklist, Start/Stop, *+ ComfyUI / + OpenAI-compatible service on this host*, costs, service table with Restart / Re-run setup, model sync, log — and what to rent), **Power** for a backend with a LAN service (the power line, key / host-key pin and the power control's settings) plus one tab per service (*facet*: its type's own form — url, derived from the address when left blank; credential, never shown again once stored: blank keeps it, *clear* removes it; cost tier, concurrency, model filters, context windows, prices, sampling defaults, the type's settings — with its status line and Drain / Bring online / Restart / Probe above it; a RunPod service's tab carries its network volume below). **+** adds a service (created disabled; on a managed host attached to it), **+ New** a backend or a managed host (rented GPU, see [Managed hosts](#managed-hosts-thunder-compute-runpod-later)); *Delete backend* once it has no services. Under the table only *Scan network*; a managed host no backend is linked to and a volume no backend uses are named above it (both may bill). The LAN model source and the model-sync catalog live in **Server → Models** |
 | **Input & Routing** | sub-tabs **Input** (what clients can call — chat aliases, generation models, endpoints), **LLM models**, **Image models**, **LoRAs** — all searchable |
 | **Aliases** | sub-tabs **Chat** and **Media** — the alias list on the left; with nothing picked the right column is the LIVE overview (chat: alias → backend · model · status + alias/model collisions; media: alias → backends, or pick a backend to see everything mapped onto it); pick an alias for its editor. Chat editor: per-alias `park_s`, reasoning/voice/sampling defaults, backends — plus that alias's live routes. Media editor: register a ComfyUI workflow, wire its node mapping, pin values (a cloud alias — Meshy, Tripo — needs no workflow: one schema-driven editor renders its endpoint + option defaults instead). Old `/ui/mapping?…` and `/ui/routing?sub=chat|gen` links redirect here. |
 | **Reasoning** | the normalized-thinking rule list (model glob × backend set → adapter) + test resolver |

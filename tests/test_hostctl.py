@@ -4011,11 +4011,19 @@ class MainWiring(unittest.IsolatedAsyncioTestCase):
         self._saved = {n: getattr(m, n) for n in (
             "backends", "config_backends", "host_controllers", "_host_tasks",
             "_hosts_booted", "backend_inflight", "_draining", "jobs_cfg", "managed_hosts",
-            "_host_errors", "_host_attached", "_host_not_attachable")}
+            "_host_errors", "_host_attached", "_host_not_attachable", "_jobs_startup_cfg")}
         self._saved_store = (store._DB_PATH, store._active)
+        import jobs
+        self._saved_jobs = {n: getattr(jobs, n) for n in (
+            "_DB_PATH", "_BLOB_DIR", "_DEFAULT_TTL", "_active", "_HISTORY_DAYS")}
         self.tmp = tempfile.mkdtemp(prefix="thunder-wiring-")
         _TMPDIRS.append(self.tmp)
         store.init(os.path.join(self.tmp, "store.db"))
+        # A service coming up enables its backend → apply_backend_change → the job store
+        # starts on its STARTUP paths (_jobs_startup_cfg, default ./jobs.db): without
+        # this, a run left a jobs.db (and jobs/) in the cwd — the repo checkout.
+        m._jobs_startup_cfg = dict(m._jobs_startup_cfg, db_path=os.path.join(self.tmp, "jobs.db"),
+                                   blob_dir=os.path.join(self.tmp, "jobs"))
         m.host_controllers = {}
         m._host_tasks = {}
         m._hosts_booted = False
@@ -4030,6 +4038,9 @@ class MainWiring(unittest.IsolatedAsyncioTestCase):
         for n, v in self._saved.items():
             setattr(self.m, n, v)
         self.store._DB_PATH, self.store._active = self._saved_store
+        import jobs
+        for n, v in self._saved_jobs.items():
+            setattr(jobs, n, v)
 
     def _host(self, name="tc", token="tok", **opts):
         """A managed host in the store; the token is its PROVIDER's (one per provider,

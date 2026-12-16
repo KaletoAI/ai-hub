@@ -530,7 +530,19 @@ def migrate_backends_v2() -> bool:
     return True
 
 
-def _legacy_put(c, f: dict) -> None:
+def _legacy_copy(f: dict, address: str) -> dict:
+    """The legacy-table copy of facet 'f' on a row at 'address': a BLANK url (derived at
+    runtime since phase 5) is written out as the url the address derives
+    (derive_facet_url) — the previous code version, which a rollback runs, reads the
+    legacy table and needs a real url on every row. backends_v2 keeps the blank."""
+    if str(f.get("url") or "").strip():
+        return f
+    d = derive_facet_url(address, f.get("type", "openai"))
+    return dict(f, url=d) if d else f
+
+
+def _legacy_put(c, f: dict, address: str = "") -> None:
+    f = _legacy_copy(f, address)
     c.execute("INSERT INTO backends (name, type, json, updated) VALUES (?,?,?,?) "
               "ON CONFLICT(name, type) DO UPDATE SET json=excluded.json, updated=excluded.updated",
               (f["name"], f.get("type", "openai"), json.dumps(f), int(time.time())))
@@ -631,6 +643,7 @@ def _upsert_backend_in(c, backend: dict, host_row: Optional[str] = None) -> None
                              f"not {host_row!r} — move_facet moves it")
         cur["facets"] = [fac if _facet_key(f) == key else f for f in cur["facets"]]
         _v2_put(c, cur)
+        address = str(cur.get("address") or "")
     else:
         if host_row is not None:
             dest = next((r for r in rows if r["name"] == host_row), None)
@@ -638,13 +651,14 @@ def _upsert_backend_in(c, backend: dict, host_row: Optional[str] = None) -> None
                 raise ValueError(f"no backend host named {host_row!r}")
         else:
             dest = _legacy_dest(rows, gkey)
-        if dest is not None:
-            dest["facets"].append(fac)
-            _v2_put(c, dest)
+        if dest is None:
+            dest = _new_host_row(gkey, [fac], {r["name"] for r in rows})
         else:
-            _v2_put(c, _new_host_row(gkey, [fac], {r["name"] for r in rows}))
+            dest["facets"].append(fac)
+        _v2_put(c, dest)
+        address = str(dest.get("address") or "")
     if _DUAL_WRITE_LEGACY:
-        _legacy_put(c, fac)
+        _legacy_put(c, fac, address)
 
 
 # config.yaml `backends:` → store, once per backend id (`type:name`). The ids already
@@ -798,6 +812,8 @@ def move_facet(name: str, btype: str, to_row: str) -> None:
         dest["facets"].append(fac)
         _v2_put(c, cur)
         _v2_put(c, dest)
+        if _DUAL_WRITE_LEGACY and not str(fac.get("url") or "").strip():
+            _legacy_put(c, fac, str(dest.get("address") or ""))   # the new row's address
 
 
 def list_backend_hosts() -> list:
@@ -941,6 +957,12 @@ def set_backend_host_fields(name: str, fields: dict) -> None:
         _v2_put(c, row)
         if set(fields) & set(HOST_META_FIELDS):
             _sync_legacy_hosts(c, {_legacy_host_key(row)})
+        if "address" in fields and _DUAL_WRITE_LEGACY:
+            # the derived urls moved with the address: rewrite the legacy copies of the
+            # row's blank-url facets (the facets themselves keep the blank)
+            for f in row.get("facets") or ():
+                if not str(f.get("url") or "").strip():
+                    _legacy_put(c, f, str(row.get("address") or ""))
 
 
 def _link_managed_row(c, rows: list, name: str) -> None:
@@ -1154,8 +1176,11 @@ def migrate_nanogpt(config_backends=(), legacy_alias_backends=()) -> dict:
                               (target,)).fetchone()):
                 raise ValueError(f"NanoGPT migration target '{target}' already exists")
             if not v2 or _DUAL_WRITE_LEGACY:
+                addr = next((str(hr.get("address") or "") for hr in v2_rows
+                             if any(_facet_key(f) == (row["name"], row["type"])
+                                    for f in hr["facets"])), "")
                 c.execute("UPDATE backends SET name=?,type='nanogpt',json=? WHERE name=? AND type=?",
-                          (target, json.dumps(data), row["name"], row["type"]))
+                          (target, json.dumps(_legacy_copy(data, addr)), row["name"], row["type"]))
             if v2:
                 old_key = (row["name"], row["type"])
                 for hr in v2_rows:

@@ -1053,10 +1053,12 @@ _POST_ACTIONS = frozenset((
     # the backend detail: "+ facet" (the tab bar's select) and "Delete backend"
     "/ui/backends/facet-add", "/ui/backends/host-delete", "/ui/backends/host-new",
     "/ui/backends/host-save2",
-    # backend power control: the row's buttons (do=off|on|status|cancel), the form's
-    # key generation and host-key pin
+    # backend power control (the backend's Power tab): its buttons (do=off|on|status|
+    # cancel), key generation and host-key pin
     "/ui/backends/power", "/ui/backends/power-key", "/ui/backends/power-scan",
     "/ui/backends/power-pin",
+    # the Power tab's Save (which facet + its power ssh / port / script)
+    "/ui/backends/power-save",
     "/ui/volumes/save", "/ui/volumes/sync", "/ui/volumes/delete-unknown", "/ui/volumes/delete",
     # managed hosts (Ruling M1: one prefix, the host as field `host`, a service as `bid`)
     "/ui/hosts/managed/save", "/ui/hosts/managed/delete",
@@ -1997,9 +1999,12 @@ def _facet_type_label(t: str) -> str:
 # backend_save reads an absent field as "cleared" — so the form posts the list of groups
 # it carries (hidden "groups") and the save touches only those; every other stored value
 # is kept as it is. "managed" (the managed-host attachment: host, remote_port,
-# local_port, svc_*, and the tunnel url) is never rendered by the console in phase 5a.
+# local_port, svc_*, and the tunnel url) is rendered only for a facet ATTACHED to a
+# managed host (phase 5b; its hidden host_managed keeps the attachment). "power" is
+# never a facet tab's group since phase 5b — the Power tab owns it
+# (/ui/backends/power-save) — so a POST naming its groups never carries it.
 # A POST without "groups" carries every group (the pre-phase-5 contract: one form with
-# every field — tests and scripts post that way).
+# every field — tests and scripts post that way), "power" included.
 _FACET_GROUPS = ("core", "models", "llm", "sampling", "comfy", "cloud", "arliai",
                  "runpod", "anthropic", "power", "managed")
 
@@ -2012,7 +2017,8 @@ def _facet_managed(fac: dict) -> bool:
 
 
 def _facet_groups(fac: dict) -> tuple:
-    """The field groups the facet tab renders for this facet (never 'managed')."""
+    """The field groups the facet tab renders for this facet: 'managed' only for a
+    facet attached to a managed host, never 'power' (the Power tab's)."""
     t = fac.get("type", "openai")
     g = ["core", "models"]
     if t == "openai" or t in adapters.DYNAMIC_CATALOG_TYPES:
@@ -2027,20 +2033,22 @@ def _facet_groups(fac: dict) -> tuple:
         g.append("runpod")
     if t == "anthropic":
         g.append("anthropic")
-    # power control: shown where it is set, and on a local ComfyUI (the eGPU case); its
-    # own group, so a facet that does not show it keeps whatever is stored
-    if str(fac.get("power_ssh") or "").strip() or (t == "comfyui" and not _facet_managed(fac)):
-        g.append("power")
+    # the service on a managed host (remote port, the command service's fields); the
+    # power control is the Power tab's — a facet form never carries it, so a facet Save
+    # keeps whatever is stored there
+    if _facet_managed(fac):
+        g.append("managed")
     return tuple(g)
 
 
 def _posted_groups(f: dict) -> set:
-    """The groups a backend Save carries: the posted 'groups' list ('core' always);
-    every group when the POST names none (see _FACET_GROUPS)."""
+    """The groups a backend Save carries: the posted 'groups' list ('core' always,
+    'power' never — the Power tab's own Save writes it, with its one-facet rule); every
+    group when the POST names none (see _FACET_GROUPS)."""
     if "groups" not in f:
         return set(_FACET_GROUPS)
     return ({g for g in str(f.get("groups") or "").split() if g in _FACET_GROUPS}
-            | {"core"})
+            - {"power"}) | {"core"}
 
 
 def _tab_key(fac: dict) -> str:
@@ -2106,6 +2114,91 @@ def facet_state(b: dict) -> tuple:
         detail = str(err.get("detail") or "")
         return "bad", label + (f" · {detail}" if detail else "")
     return "ok", "healthy"
+
+
+# The managed-host symbol of the table (one dot before the facets): (state, colour)
+# per controller phase — running = green, off = grey, failed = red, everything else
+# (starting, stopping, an op in flight) yellow.
+_HOST_RUNNING = ("syncing", "ready")          # hostctl._SYNC_PHASES: the service is up
+
+
+def host_state(v) -> tuple:
+    """The ONE place a managed host's table colour is decided: its view (main.host_view,
+    None when there is none) → (state, reason), state "ok" | "bad" | "off" | "warn" —
+    the facet palette. An op in flight is "warn" whatever the phase (a Start is still
+    'off' until its create); failed or undriven (host_error) is "bad"; off is "off";
+    syncing/ready is "ok"; every other phase (creating … starting, draining …
+    deleting) is "warn". The reason is the phase (+ the op). Pure."""
+    if not isinstance(v, dict):
+        return "off", "no controller state"
+    phase = str(v.get("phase") or "off")
+    op = v.get("op")
+    why = phase + (f" · {op}" if op else "")
+    if phase == "failed" or v.get("host_error"):
+        return "bad", why + (f" · {v.get('host_error')}" if v.get("host_error") else "")
+    if op:
+        return "warn", why
+    if phase == "off":
+        return "off", why
+    if phase in _HOST_RUNNING:
+        return "ok", why
+    return "warn", why
+
+
+def _host_symbol(name: str, v) -> str:
+    """The managed host itself in the table: a dot + 'host', before the facets."""
+    st, why = host_state(v)
+    return (f'<span class="ffacet" title="{_esc(f"managed host {name}: {why}")}" '
+            f'data-state="{st}"><span class="fdot {st}">■</span>host</span>')
+
+
+def _facet_eff_url(fac: dict, row: dict) -> str:
+    """The url a facet runs with: its stored one, else the one its row's address
+    derives (store.derive_facet_url) — "" when it has none."""
+    u = str(fac.get("url") or "").strip()
+    return u or store.derive_facet_url(str((row or {}).get("address") or ""),
+                                       fac.get("type", "openai"))
+
+
+def _power_facets(row: dict) -> list:
+    """The facets the Power tab may switch: those with a LAN/local url
+    (adapters.is_lan_url of the effective url) that are NOT attached to a managed host
+    (a rented VM has no hardware to switch) — plus any facet that already carries
+    `power_ssh`, so its settings can still be seen and cleared after its url changed.
+    Sorted like the tabs."""
+    out = []
+    for f in sorted(row.get("facets") or [], key=lambda x: (str(x.get("type")), str(x.get("name")))):
+        has = bool(str(f.get("power_ssh") or "").strip())
+        if has or (not _facet_managed(f) and adapters.is_lan_url(_facet_eff_url(f, row))):
+            out.append(f)
+    return out
+
+
+def _power_carrier(row: dict) -> Optional[dict]:
+    """The facet the power control is configured on (power_ssh set), None without one."""
+    return next((f for f in _power_facets(row) if str(f.get("power_ssh") or "").strip()), None)
+
+
+def _mhost_row(name: str) -> Optional[str]:
+    """The backend row that IS managed host 'name' — by its `managed` link, never by
+    name (a row may be suffixed -2); None when there is none."""
+    if not name or not store.is_active():
+        return None
+    try:
+        rows = store.backend_host_summaries()
+    except Exception as e:                              # noqa: BLE001 — a redirect, not the op
+        logger.warning(f"ui: backend rows unreadable: {type(e).__name__}")
+        return None
+    return next((r["name"] for r in rows if r.get("managed") == name), None)
+
+
+def _mhost_back(name: str, msg: str) -> RedirectResponse:
+    """A managed-host action's answer → that host's backend, Managed host tab (the plain
+    Backends page when no row is linked to it)."""
+    row = _mhost_row(name)
+    if row:
+        return RedirectResponse(_bk_href(row, "managed", msg), status_code=303)
+    return RedirectResponse("/ui/backends?msg=" + _q(str(msg)[:600]), status_code=303)
 
 
 def _facet_facts(b: dict) -> list:
@@ -2179,11 +2272,13 @@ def _facet_symbol(b: Optional[dict], fac: dict) -> str:
             f'{_esc(_facet_type_label(fac.get("type", "openai")))}</span>')
 
 
-def _backends_table(rows: list, bmap: dict, sel: str) -> str:
+def _backends_table(rows: list, bmap: dict, sel: str, hviews: Optional[dict] = None) -> str:
     """The ONE backend table: name (+ label) | address | facets. No buttons, no forms —
     selecting is a plain link on the name, stretched over the row by CSS (a.rowlink);
     the facet cell carries the same link, above the stretch, so its tooltips stay
-    reachable. Rows keyed for the live morph."""
+    reachable. A managed host's row shows the host itself first (_host_symbol over
+    'hviews' {managed name: view}). Rows keyed for the live morph."""
+    hviews = hviews or {}
     if not rows:
         return "<p class='muted' data-k='backends-none'>No backends.</p>"
     trs = ""
@@ -2196,6 +2291,8 @@ def _backends_table(rows: list, bmap: dict, sel: str) -> str:
         facets = sorted(r.get("facets") or [], key=lambda f: (str(f.get("type")), str(f.get("name"))))
         dots = ("".join(_facet_symbol(bmap.get(_bid(f)), f) for f in facets)
                 or '<span class="muted">no facets</span>')
+        if r.get("managed"):
+            dots = _host_symbol(str(r["managed"]), hviews.get(r["managed"])) + dots
         trs += (f'<tr class="brow{" sel" if name == sel else ""}" data-k="brow-{_esc(name)}">'
                 f'<td><a class="rowlink" href="{href}">{_esc(name)}</a>{lab}{mg}</td>'
                 f'<td>{_esc(r.get("address") or "")}</td>'
@@ -2235,38 +2332,43 @@ def _managed_host_entries() -> Optional[dict]:
         return None
 
 
-def _power_section(src: dict, oid: str) -> str:
-    """The backend form's "Power control" block (power.py): the three fields — rendered
-    for every type, inside the form — and, for a SAVED backend with `power_ssh`, its
-    key, the authorized_keys line to install on the host (copy button) and the host-key
-    pin (Fetch → compare → Confirm). The buttons are POSTs on the page's action form
-    (`form=gw-act`), never a submit of this form. Never generates or connects."""
+def _power_fields_html(src: dict) -> str:
+    """The power control's three fields (power.py) — inside the Power tab's form
+    (POST /ui/backends/power-save). 'src' = the facet that carries them (or a refused
+    Save's typed values)."""
     g = lambda k: str(src.get(k) if src.get(k) is not None else "")
-    out = ('<details class="optblock"' + (" open" if g("power_ssh") else "") + ">"
-           "<summary>Power control <span class='muted'>— switch the device off and on "
-           "safely (host script over ssh)</span></summary>"
-           + _field("power ssh", _inp("power_ssh", g("power_ssh"), placeholder="root@gpu-host"),
-                    hint="<code>user@host</code> the gateway runs the host script as. Blank = "
-                         "no power control for this backend.")
-           + _field("power ssh port", _inp("power_ssh_port", g("power_ssh_port"),
-                                           placeholder="22", typ="number"))
-           + _field("power script", _inp("power_script", g("power_script"),
-                                         placeholder="/usr/local/sbin/egpu-power"),
-                    hint="The script's path on that host — only used to show the "
-                         "<code>authorized_keys</code> line below; the gateway never sends it.")
-           + "<p class='hint'>The gateway sends only <code>status --json</code>, "
-             "<code>off --stop-ct --json</code> and <code>on --start-ct --json</code> — the "
-             "host's <code>authorized_keys</code> forces its script on the key, so the key can "
-             "run nothing else. <b>Switch off</b> drains the backend (new jobs that could only "
-             "run here are refused, running and already queued ones finish), disables it and "
-             "runs <code>off</code>; the row says when the power may be cut. Contract: "
-             "README → Backend power control.</p>")
+    return (_field("power ssh", _inp("power_ssh", g("power_ssh"), placeholder="root@gpu-host"),
+                   hint="<code>user@host</code> the gateway runs the host script as. Blank = "
+                        "no power control for this backend.")
+            + _field("power ssh port", _inp("power_ssh_port", g("power_ssh_port"),
+                                            placeholder="22", typ="number"))
+            + _field("power script", _inp("power_script", g("power_script"),
+                                          placeholder="/usr/local/sbin/egpu-power"),
+                     hint="The script's path on that host — only used to show the "
+                          "<code>authorized_keys</code> line below; the gateway never sends it.")
+            + "<p class='hint'>The gateway sends only <code>status --json</code>, "
+              "<code>off --stop-ct --json</code> and <code>on --start-ct --json</code> — the "
+              "host's <code>authorized_keys</code> forces its script on the key, so the key can "
+              "run nothing else. <b>Switch off</b> drains the facet (new jobs that could only "
+              "run here are refused, running and already queued ones finish), disables it and "
+              "runs <code>off</code>; the line above says when the power may be cut. Contract: "
+              "README → Backend power control.</p>")
+
+
+def _power_keys_block(src: dict, oid: str) -> str:
+    """The Power tab's key block (outside its form, live): for a SAVED facet with
+    `power_ssh` its key, the authorized_keys line to install on the host (copy button)
+    and the host-key pin (Fetch → compare → Confirm). The buttons are POSTs on the
+    page's action form (`form=gw-act`). Never generates or connects. Keyed by the
+    facet id: keys and pins belong to the facet (backend id), not to the tab."""
+    g = lambda k: str(src.get(k) if src.get(k) is not None else "")
     st = _power_setup(oid) if oid else None
+    k = f"pkeys-{_esc(oid)}"
     if not st:
         hint = ("Save with <b>power ssh</b> set — the key and the host-key pin appear here "
                 "afterwards." if not oid or not g("power_ssh") else
                 "Save first — the key and the host-key pin follow the saved settings.")
-        return out + f"<p class='hint'>{hint}</p></details>"
+        return f'<div data-k="{k}"><p class="hint">{hint}</p></div>'
     bq = _q(oid)
     pub = str(st.get("public_key") or "")
     line = str(st.get("line") or "")
@@ -2288,7 +2390,7 @@ def _power_section(src: dict, oid: str) -> str:
     else:
         rows.append("<p class='hint'>No key yet.</p>"
                     + _btn("Generate key", f"/ui/backends/power-key?id={bq}", "secondary",
-                           sm=True, title="Create this backend's ed25519 key (once)"))
+                           sm=True, title="Create this facet's ed25519 key (once)"))
     if st.get("pinned_fp"):
         rows.append(f"<p class='hint'>Host key <code>{_esc(st['pinned_fp'])}</code> pinned.</p>")
     elif st.get("pin_stale"):
@@ -2309,7 +2411,7 @@ def _power_section(src: dict, oid: str) -> str:
                      confirm=f"Pin host key {fp}? Only if the host shows exactly this "
                              "fingerprint.")
     rows.append(f'<div class="tacts">{acts}</div>')
-    return out + "".join(rows) + "</details>"
+    return f'<div data-k="{k}"><div class="grouphdr">Key and host key</div>' + "".join(rows) + "</div>"
 
 
 def _sampling_text(d) -> str:
@@ -2600,7 +2702,7 @@ def _host_delete_block(row: dict) -> str:
     why = ""
     if row.get("managed"):
         why = (f"it is managed host {row.get('managed')}'s backend — delete the managed host "
-               "first (Managed hosts section)")
+               "first (Managed host tab; the backend then stays as a normal one)")
     elif row.get("facets"):
         why = "remove its facets first"
     if why:
@@ -2617,7 +2719,8 @@ def _facet_status(b: Optional[dict], fac: dict) -> str:
     """A facet tab's live block (outside its form): the state as badges + the facts,
     whether it is in routing, and its actions as POST buttons on the existing handlers
     with their existing rules — drain / cancel drain / bring online (stepping aside while
-    the power control owns the facet), restart ComfyUI, RunPod probe, the power line."""
+    the power control owns the facet), restart ComfyUI, RunPod probe. The power line
+    and its actions are the backend's Power tab's (_power_tab)."""
     bid = _bid(fac)
     k = f"fst-{_esc(bid)}"
     if b is None:
@@ -2667,7 +2770,7 @@ def _facet_status(b: Optional[dict], fac: dict) -> str:
     return (f'<div class="fstatus" data-k="{k}"><p>{badge}{rt}'
             f'</p><p class="hint" style="margin:2px 0 6px">{_esc(facts)}</p>'
             + (f'<div class="tacts">{acts}</div>' if acts else "")
-            + _power_line(b) + "</div>")
+            + "</div>")
 
 
 def _facet_form(fac: dict, row: dict, err: str = "", raw: Optional[dict] = None,
@@ -2865,9 +2968,55 @@ def _facet_form(fac: dict, row: dict, err: str = "", raw: Optional[dict] = None,
                               "discovery is denied.")
                 + "<p class='hint'>A verbatim passthrough: sampling defaults, the reasoning "
                   "toggle and cache rewriting are deliberately not applied.</p>")
-    if "power" in groups:
-        out += _power_section(fac, bid)
+    if "managed" in groups:
+        out += _managed_service_fields(fac, t)
     return _scope_ids(out + "</form>", "f" + _pid(bid))
+
+
+def _managed_service_fields(fac: dict, t: str) -> str:
+    """A facet tab's 'managed' group: the facet is a SERVICE on a managed host. Hidden
+    host_managed keeps the attachment (backend_save's 'managed' group then re-checks it
+    with _managed_host_problems and keeps local port + tunnel url); shown: the port the
+    service listens on inside the VM and, for an OpenAI-compatible server, its setup
+    script, start command and health path. No detach here: a facet moves off a managed
+    host by being removed."""
+    g = lambda k, d="": str(fac.get(k) if fac.get(k) not in (None, "") else d)
+    prof = services.profile_for({"type": t})
+    rp_default = str(prof.default_port) if prof else ""
+    out = (f'<input type="hidden" name="host_managed" value="{_esc(fac.get("host") or "")}">'
+           '<div class="grouphdr">Service on the managed host</div>'
+           + f"<p class='hint'>Runs on managed host <b>{_esc(fac.get('host'))}</b>, reached "
+             "through the gateway's ssh tunnel (url above = the tunnel's end, local port "
+             f"{_esc(fac.get('local_port') or '?')}).</p>"
+           + _field("remote port", _inp("remote_port", g("remote_port", rp_default),
+                                        placeholder=rp_default or "8000", typ="number"),
+                    hint="The port the service listens on <b>inside the VM</b>, on "
+                         "<code>127.0.0.1</code> — unique per host (ComfyUI 8188, an "
+                         "OpenAI-compatible server 8000 by default)."))
+    if t == "comfyui":
+        out += ("<p class='hint'>ComfyUI is installed and started by the host's ComfyUI "
+                "bootstrap (one ComfyUI per host). A blank comfy input dir becomes "
+                "<code>/home/ubuntu/ComfyUI/input</code>.</p>")
+    elif t == "openai":
+        out += (_field("setup script", _textarea("svc_setup", g("svc_setup"), rows=5,
+                                                 placeholder="pip install -U vllm"),
+                       hint="Optional shell script, run once per host snapshot (again whenever "
+                            "it changes). <b>No tokens here</b> — it is stored in plain text; "
+                            "the HF token belongs in <b>Server → API Keys</b>. A command that "
+                            "reads stdin consumes the rest of the script: use <code>-y</code> "
+                            "or <code>&lt;/dev/null</code>.")
+                + _field("start command", _textarea("svc_start", g("svc_start"), rows=3,
+                                                    placeholder="vllm serve <model> "
+                                                                "--host 127.0.0.1 --port 8000"),
+                         hint="Required. Runs in a restart loop with its own "
+                              "<code>HF_HOME</code>; it must listen on "
+                              "<code>127.0.0.1:&lt;remote port&gt;</code>. <b>No tokens here</b> "
+                              "— stored in plain text.")
+                + _field("health path", _inp("svc_health", g("svc_health"),
+                                             placeholder=services.HEALTH_DEFAULT),
+                         hint="Probed through the tunnel; 200, 401 or 403 = up. "
+                              f"Blank = <code>{services.HEALTH_DEFAULT}</code>."))
+    return out
 
 
 def _facet_caption(fac: dict, row: dict) -> str:
@@ -2883,47 +3032,113 @@ def _facet_caption(fac: dict, row: dict) -> str:
 
 def _backend_detail(row: dict, bmap: dict, tab: str = "", *, general: str = "",
                     forms: Optional[dict] = None, note: str = "") -> str:
-    """The right column for backend 'row': header, the tab bar (General, one tab per
+    """The right column for backend 'row': header, the tab bar (General, Managed host
+    for a managed host's row, Power for a backend with a local facet, one tab per
     facet, "+" to add one) and every pane in the DOM (only 'display' switches, _TABS_JS).
     'tab' = the tab to open first (the ?tab= of a redirect, a refused Save's tab) — the
     bar carries it as data-tab-init, which _TABS_JS applies ONCE at load. 'general' /
-    'forms' {tab key: html} replace a form with a refused Save's typed version."""
+    'forms' {key: html} replace a form with a refused Save's typed version: a facet tab
+    key, "power", "managed" or "vol:<facet tab key>" (that facet's volume form)."""
     forms = forms or {}
     name = str(row.get("name") or "")
     facets = sorted(row.get("facets") or [], key=lambda f: (str(f.get("type")), str(f.get("name"))))
-    keys = ["general"] + [_tab_key(f) for f in facets]
+    mname = str(row.get("managed") or "")
+    show_power = bool(_power_facets(row))
+    head = [("general", "General")]
+    if mname:
+        head.append(("managed", "Managed host"))
+    if show_power:
+        head.append(("power", "Power"))
+    tabs = head + [(_tab_key(f), _facet_caption(f, row)) for f in facets]
+    keys = [k for k, _l in tabs]
     first = tab if tab in keys else "general"
     btns = "".join(
         f'<button type="button" class="btab{" on" if k == first else ""}" data-tab="{_esc(k)}">'
-        f'{_esc(lbl)}</button>'
-        for k, lbl in [("general", "General")] + [(_tab_key(f), _facet_caption(f, row)) for f in facets])
-    if row.get("managed"):
-        add = ('<span class="muted" style="align-self:center;padding:0 8px" title="Services on a '
-               'managed host are added on its managed-host tab (next phase)">+</span>')
-    else:
-        add = _add_select(f"/ui/backends/facet-add?b={_q(name)}&type=",
-                          '<option value="">+ facet</option>'
-                          + "".join(f'<option value="{_esc(t)}">{_esc(_facet_type_label(t))}</option>'
-                                    for t in _facet_types()))
+        f'{_esc(lbl)}</button>' for k, lbl in tabs)
+    # a managed host runs services (ComfyUI / OpenAI-compatible), added ATTACHED
+    types = _MANAGED_FACET_TYPES if mname else _facet_types()
+    add = _add_select(f"/ui/backends/facet-add?b={_q(name)}&type=",
+                      '<option value="">' + ("+ service" if mname else "+ facet") + "</option>"
+                      + "".join(f'<option value="{_esc(t)}">{_esc(_facet_type_label(t))}</option>'
+                                for t in types))
     init = f' data-tab-init="{_esc(tab)}"' if tab in keys else ""
     bar = f'<div class="btabs" id="btabs"{init}>{btns}{add}</div>'
     pane = lambda k: (f'<div class="bpane" data-btab="{_esc(k)}" data-k="pane-{_pid(k)}"'
                       + ("" if k == first else ' style="display:none"') + ">")
     lab = f' <span class="muted">{_esc(row.get("label"))}</span>' if row.get("label") else ""
-    mg = (" " + _badge(f"managed host {row.get('managed')}", "muted")) if row.get("managed") else ""
+    mg = (" " + _badge(f"managed host {mname}", "muted")) if mname else ""
     out = (f'<div class="formbar"><h2>{_esc(name)}{lab}{mg}</h2></div>'
            + (f'<p class="hint" role="status">{note}</p>' if note else "")
            + bar
            + pane("general")
            + f'<div data-live-skip data-k="gform-{_pid(name)}">{general or _general_form(row)}</div>'
            + _facets_table(row, bmap) + _host_delete_block(row) + "</div>")
+    if mname:
+        out += pane("managed") + _managed_tab(row, forms.get("managed")) + "</div>"
+    if show_power:
+        out += pane("power") + _power_tab(row, bmap, forms.get("power")) + "</div>"
     for f in facets:
         k = _tab_key(f)
         out += (pane(k) + _facet_status(bmap.get(_bid(f)), f)
                 + f'<div data-live-skip data-k="fform-{_pid(k)}">{forms.get(k) or _facet_form(f, row)}</div>'
+                + (_runpod_volume_block(f, forms.get("vol:" + k)) if f.get("type") == "runpod" else "")
                 + "</div>")
     return out
 
+
+# The facet types "+ service" offers on a managed host: the types with a service
+# profile (services.profile_for) — what the old card's "+ ComfyUI / + OpenAI-compatible
+# service on this host" links offered.
+_MANAGED_FACET_TYPES = ("comfyui", "openai")
+
+
+def _power_tab(row: dict, bmap: dict, form: Optional[str] = None) -> str:
+    """The Power tab (backends v2 phase 5b): live, outside any form, the facet the
+    power control switches — its state line and actions exactly as _power_line offers
+    them (refusals and confirmations included) — and its key / authorized_keys line /
+    host-key pin (_power_keys_block); below, under data-live-skip, ONE form
+    (POST /ui/backends/power-save): which facet, power ssh, port, script. The settings
+    stay STORED on that facet: state, keys and pins are keyed by its backend id."""
+    name = str(row.get("name") or "")
+    car = _power_carrier(row)
+    if car is not None:
+        b = bmap.get(_bid(car))
+        line = (_power_line(dict(b, name=b.get("name") or car.get("name"))) if b is not None else "")
+        live = (f'<div class="grouphdr">Power control · {_esc(_facet_type_label(car.get("type", "openai")))}'
+                f' · {_esc(car.get("name"))}</div>'
+                + (line or ("<p class='muted'>Not live yet — the gateway has not picked the "
+                            "facet up (a moment after a Save).</p>" if b is None else
+                            "<p class='muted'>No power state yet.</p>"))
+                + _power_keys_block(car, _bid(car)))
+    else:
+        live = ("<p class='hint'>No facet of this backend has power control yet: choose the "
+                "facet whose device a person switches off by hand, set <b>power ssh</b> and "
+                "Save.</p>")
+    return (f'<div data-k="ptab-{_pid(name)}">{live}</div>'
+            f'<div data-live-skip data-k="pform-{_pid(name)}">{form or _power_form(row)}</div>')
+
+
+def _power_form(row: dict, vals: Optional[dict] = None, err: str = "") -> str:
+    """The Power tab's form: the facet select (the backend's _power_facets, the one
+    with power_ssh preselected) and the three fields of that facet. 'vals' = a refused
+    Save's typed values (shown as typed)."""
+    name = str(row.get("name") or "")
+    facs = _power_facets(row)
+    car = _power_carrier(row)
+    v = vals or {}
+    cur = v.get("facet") or (_bid(car) if car is not None else (_bid(facs[0]) if facs else ""))
+    src = v if vals is not None else (car or {})
+    opts = [(_bid(f), f"{_facet_type_label(f.get('type', 'openai'))} · {f.get('name')}") for f in facs]
+    return _scope_ids(
+        f'<form action="/ui/backends/power-save" method="post" data-guard>'
+        f'<input type="hidden" name="row" value="{_esc(name)}">'
+        f'<div class="formbar"><h3>Power</h3>{_btn("Save", submit=True)}</div>'
+        + _form_err(err)
+        + _field("switches facet", _select("facet", opts, cur),
+                 hint="The facet whose device is switched off and on. Its settings, key and "
+                      "host-key pin belong to that facet; to move them to another facet, "
+                      "clear power ssh here first.")
+        + _power_fields_html(src) + "</form>", "p" + _pid(name))
 
 
 def _address_problem(address: str) -> str:
@@ -2958,7 +3173,8 @@ def _new_backend_form(vals: Optional[dict] = None, err: str = "") -> str:
             "if(a&&!a.value&&m[this.value])a.value=m[this.value];\">" + opts + "</select>")
     extra = "".join(f'<input type="hidden" name="{k}" value="{_esc(v.get(k))}">'
                     for k in ("url", "local") if v.get(k))
-    return (f'<form action="/ui/backends/host-new" method="post" data-guard>{extra}'
+    return (_new_kind_bar("backend")
+            + f'<form action="/ui/backends/host-new" method="post" data-guard>{extra}'
             f'<div class="formbar"><h2>New backend</h2>'
             f'{_btn("Create", submit=True)}{_btn("Cancel", "/ui/backends", "secondary")}</div>'
             + _form_err(err)
@@ -3024,9 +3240,51 @@ def _add_facet(row: dict, btype: str, url: str = "", local: bool = False) -> str
     return name
 
 
+def _add_managed_facet(row: dict, btype: str) -> tuple:
+    """"+ service" / the host card's "+ … on this host" on a managed host's backend: a
+    new DISABLED facet ATTACHED to the managed host → (routing name, "") or ("", why
+    nothing was written). What the old card's pre-filled form saved: `host` = the
+    managed name, `remote_port` = the type's default (the next free one on that host
+    when another service holds it), the tunnel's local port from _assign_local_port, url
+    = its end, and the same refusals _managed_host_problems applies (unknown host, no
+    service profile, a config backend, one ComfyUI per host, a remote port or file-name
+    slug in use). A command service's start command is set in its tab afterwards (the
+    controller shows it down with the reason until then; it stays disabled)."""
+    rname = str(row.get("name") or "")
+    mname = str(row.get("managed") or "")
+    if btype not in _MANAGED_FACET_TYPES:
+        return "", (f"a managed host runs ComfyUI or OpenAI-compatible services only — "
+                    f"not {_facet_type_label(btype)}")
+    prof = services.profile_for({"type": btype})
+    existing = [*store.list_backends(), *_gateway_info().get("backends", [])]
+    name = _free_facet_name(rname, btype, existing)
+    held = set()
+    for x in store.list_backends():
+        xp = services.profile_for(x)
+        if xp is not None and str(x.get("host") or "").strip() == mname:
+            held.add(x.get("remote_port") or xp.default_port)
+    rp = prof.default_port if prof is not None else 0
+    while rp in held and rp < 65535:
+        rp += 1
+    problems = _managed_host_problems(mname, name, btype, (name, btype), rp, str(rp))
+    if problems:
+        return "", problems[0]
+    try:
+        lp = _assign_local_port(name, btype, None)
+    except Exception as e:                              # the range is exhausted
+        return "", f"no local port for the tunnel: {e}"
+    fac = {"name": name, "type": btype, "url": f"http://127.0.0.1:{lp}", "enabled": False,
+           "paid": False, "host": mname, "remote_port": rp, "local_port": lp}
+    if btype == "comfyui":
+        fac.update(_MANAGED_COMFY_DIRS)
+    store.upsert_backend(fac, host_row=rname)
+    return name, ""
+
+
 async def backend_facet_add(request: Request):
     """"+ facet" (POST): a new DISABLED facet of the chosen type in this backend, then
-    its tab. Refused for a managed host's backend (its services come with its own tab)."""
+    its tab. On a managed host's backend the facet is a SERVICE attached to the host
+    (_add_managed_facet); a refusal comes back as the message, nothing written."""
     f = await _form(request)
     rname = (f.get("b") or request.query_params.get("b", "") or "").strip()
     btype = (f.get("type") or request.query_params.get("type", "") or "").strip()
@@ -3036,9 +3294,14 @@ async def backend_facet_add(request: Request):
     if btype not in _facet_types():
         return RedirectResponse(_bk_href(rname, msg=f"unknown facet type '{btype}'"), status_code=303)
     if row.get("managed"):
-        return RedirectResponse(_bk_href(rname, msg="a managed host's services are added on its "
-                                                    "managed-host tab — not in this version yet"),
-                                status_code=303)
+        name, why = _add_managed_facet(row, btype)
+        if why:
+            return RedirectResponse(_bk_href(rname, "managed", f"not added: {why}"),
+                                    status_code=303)
+        _apply_backends()
+        logger.info(f"ui: backend '{rname}': added service {btype}:{name} on managed host "
+                    f"{row.get('managed')} (disabled)")
+        return RedirectResponse(_bk_href(rname, f"f:{btype}:{name}"), status_code=303)
     name = _add_facet(row, btype)
     _apply_backends()
     logger.info(f"ui: backend '{rname}': added facet {btype}:{name} (disabled)")
@@ -3175,14 +3438,19 @@ async def _backends_view(qp, detail: Optional[str] = None, status: int = 200,
                          notice: Optional[str] = None, sel: Optional[str] = None,
                          tab: str = "", general: str = "",
                          forms: Optional[dict] = None) -> HTMLResponse:
-    """The Backends tab. Left: the backend table, then (this phase) the managed-hosts,
-    RunPod-volume and scan sections. Right: the selected backend ('?b=<row>', '?tab=' =
-    its first tab) — or '?new=1' / a managed-host / volume form. 'detail' replaces the
-    right column outright (a refused new-backend form); 'general' / 'forms' replace one
-    form of the open backend with a refused Save's typed version, shown on tab 'tab'
-    (those pages are never live: their URL is the POST action). 'notice' = why a POST
-    action was refused, shown on top. The old '?edit=<type:name>' opens the facet's
-    backend on its tab (links that name only a facet keep working)."""
+    """The Backends tab. Left: the backend table and, under it, ONLY the scan panel
+    (backends v2 phase 5b — managed hosts, power and RunPod volumes are tabs of the
+    open backend); above the table, a line per managed host no row is linked to and per
+    RunPod volume no backend uses (both may still bill — each opens its card on its own).
+    Right: the selected backend ('?b=<row>', '?tab=' = its first tab) — or '?new=1' /
+    the new-managed-host form ('?mhost_new=1') / a standalone host or volume card
+    ('?mhost=<name>' of an unlinked host, '?vol=<name>'). '?mhost=<name>' of a linked
+    host opens its row on the Managed host tab. 'detail' replaces the right column
+    outright (a refused new-backend form); 'general' / 'forms' replace one form of the
+    open backend with a refused Save's typed version, shown on tab 'tab' (those pages
+    are never live: their URL is the POST action). 'notice' = why a POST action was
+    refused, shown on top. The old '?edit=<type:name>' opens the facet's backend on its
+    tab (links that name only a facet keep working)."""
     binfo = _gateway_info().get("backends", [])
     bmap = {_bid(b): b for b in binfo}
     rows = store.list_backend_hosts() if store.is_active() else []
@@ -3195,17 +3463,14 @@ async def _backends_view(qp, detail: Optional[str] = None, status: int = 200,
         en, et = _parse_bid(edit_id)
         sel = _facet_row(edit_id) or ""
         tab = tab or (f"f:{et}:{en}" if sel else "")
-    # a managed host card's "+ … on this host" (GET ?new=1&type=&host=<managed host>):
-    # that host's backend, with the reason nothing can be added from here yet
-    mhost_add = bool(qp.get("new")) and bool(qp.get("host"))
-    if mhost_add and not sel:
-        mr = next((r for r in rows if r.get("managed") == qp.get("host")), None)
-        sel = mr["name"] if mr else ""
-        note = ("A service on a managed host is added on that host's managed-host tab of "
-                "this page, which comes with the next version of the console — it cannot be "
-                "added here yet.")
-    static = (refused or notice is not None or (bool(qp.get("new")) and not mhost_add)
-              or bool(qp.get("mhost")) or bool(qp.get("mhost_new")))
+    linked = {str(r.get("managed")): r["name"] for r in rows if r.get("managed")}
+    # an old card link (?mhost=<name>, ?new=1&host=<name>): the host's backend row
+    mh = qp.get("mhost", "") or (qp.get("host", "") if qp.get("new") else "")
+    if mh and not sel and mh in linked:
+        sel, tab = linked[mh], tab or "managed"
+    mhost_alone = bool(qp.get("mhost")) and not sel
+    static = (refused or notice is not None or (bool(qp.get("new")) and not sel)
+              or bool(qp.get("mhost_new")))
     row = next((r for r in rows if r.get("name") == sel), None) if sel else None
     scan_st = _scan_status()
     tviews = _host_views()
@@ -3220,6 +3485,7 @@ async def _backends_view(qp, detail: Optional[str] = None, status: int = 200,
             kinds = {}
         for _n, v in tviews + vviews:
             v["_src_kinds"] = kinds if isinstance(kinds, dict) else {}
+    hv = dict(tviews)
     # what a console action answered (the buttons redirect here with it) — a refusal
     # raised before the op's first await only ever shows up here
     msg = (qp.get("msg", "") or "")[:600]
@@ -3227,34 +3493,53 @@ async def _backends_view(qp, detail: Optional[str] = None, status: int = 200,
                 if msg else "")
     if notice:
         msg_html += f'<p class="bad" role="alert" data-k="backends-notice">{_esc(notice[:600])}</p>'
+    # billing things no backend row shows: a controller no row is linked to (its entry
+    # gone while not off), a volume no backend uses — both may bill
+    for n, _v in tviews:
+        if n not in linked:
+            msg_html += (f'<p class="bad" data-k="mhost-unlinked-{_esc(n)}">Managed host '
+                         f'<b>{_esc(n)}</b> belongs to no backend — '
+                         f'<a href="/ui/backends?mhost={_q(n)}">open its card</a></p>')
+    for n, v in vviews:
+        if not v.get("backends"):
+            msg_html += (f'<p class="warn" data-k="vol-unused-{_esc(n)}">RunPod volume '
+                         f'<b>{_esc(n)}</b> is used by no backend (it still bills) — '
+                         f'<a href="/ui/backends?vol={_q(n)}">open it</a></p>')
     list_html = (f'<div class="bar"><h2>Backends</h2>{_btn("+ New", "/ui/backends?new=1")}'
                  f'<form action="/ui/backends/scan" method="post" style="display:inline">'
                  f'{_btn("Scan network", kind="secondary", submit=True)}</form></div>'
                  + msg_html
-                 + _backends_table(rows, bmap, row["name"] if row else "")
+                 + _backends_table(rows, bmap, row["name"] if row else "", hv)
                  + (_BILLING_LEGEND if any(_backend_billing(b) is not None for b in binfo) else "")
-                 + _managed_hosts_section(tviews)
-                 + _runpod_volumes_section(vviews)
                  + _scan_panel(scan_st))
     if detail is not None:
         pass
-    elif qp.get("new") and not mhost_add:
-        detail = _new_backend_form({k: qp.get(k, "") for k in ("name", "address", "type", "url", "local")})
-    elif qp.get("vol_new"):
-        detail = _volume_form({"new": True})
-    elif qp.get("vol_edit"):
-        vn = qp.get("vol_edit", "")
-        vv = _volume_view(vn)
-        # the form edits the START size (the view's size_gb is RunPod's, 0 before the create)
-        detail = (_volume_form(dict(vv, name=vn, new=False, current_gb=vv.get("size_gb"),
-                                    size_gb=vv.get("start_size_gb", vv.get("size_gb"))))
-                  if vv is not None else _form_err("unknown RunPod volume"))
-    elif qp.get("mhost_new"):
-        detail = _managed_host_form(new=True, provider=qp.get("provider", ""))
-    elif qp.get("mhost"):
-        detail = _managed_host_form(qp.get("mhost", ""), new=False)
     elif row is not None:
         detail = _backend_detail(row, bmap, tab, general=general, forms=forms, note=_esc(note))
+    elif qp.get("new"):
+        detail = _new_backend_form({k: qp.get(k, "") for k in ("name", "address", "type", "url", "local")})
+    elif qp.get("mhost_new"):
+        detail = _new_kind_bar("managed") + _managed_host_form(new=True, provider=qp.get("provider", ""))
+    elif mhost_alone:
+        mn = qp.get("mhost", "")
+        v = hv.get(mn)
+        detail = (f"<h2>Managed host {_esc(mn)}</h2>"
+                  + (f'<div data-k="mhalone-{_pid(mn)}"><p class="bad">No backend is linked to '
+                     "this host — its card stays here while it may still bill.</p>"
+                     + _host_card(mn, v) + _orphan_snaps_block() + "</div>"
+                     + f'<div data-live-skip data-k="mhalone-form-{_pid(mn)}">'
+                     + _managed_host_form(mn, new=False, embedded=True) + "</div>"
+                     if v is not None else
+                     f"<p class='bad'>There is no managed host named <code>{_esc(mn)}</code>.</p>"))
+    elif qp.get("vol"):
+        vn = qp.get("vol", "")
+        vv = _volume_view(vn)
+        detail = (f'<h2>RunPod volume {_esc(vn)}</h2><div data-k="volalone">'
+                  + _volume_card(vn, dict(vv)) + "</div><div data-live-skip data-k='volalone-form'>"
+                  + _volume_form(dict(vv, name=vn, new=False, current_gb=vv.get("size_gb"),
+                                      size_gb=vv.get("start_size_gb", vv.get("size_gb"))))
+                  + "</div>" if vv is not None else
+                  f"<h2>RunPod volume</h2><p class='bad'>No RunPod volume named <b>{_esc(vn)}</b>.</p>")
     elif sel:
         detail = f"<h2>Details</h2><p class='bad'>No backend named <b>{_esc(sel)}</b>.</p>"
     else:
@@ -3264,7 +3549,8 @@ async def _backends_view(qp, detail: Optional[str] = None, status: int = 200,
             f'<div class="col">{detail}</div></div>')
     draining_now = any(b.get("draining") for b in binfo)      # watch the count drain → offline
     # a managed host that is not off (or an op in flight — a start is still 'off' until
-    # its create) changes phase on its own: the card must follow it
+    # its create) changes phase on its own: its card (Managed host tab) and the table's
+    # host symbol must follow it
     host_busy = any(v.get("phase") != "off" or v.get("op") for _n, v in tviews)
     probing = any(((b.get("runpod") or {}).get("probe") or {}).get("state") == "running"
                   for b in binfo)
@@ -3278,13 +3564,25 @@ async def _backends_view(qp, detail: Optional[str] = None, status: int = 200,
                           or b["power"].get("state") in power.RUNNING
                           or b["power"].get("state") == power.STARTING)
                      for b in binfo)
-    # An open backend keeps the page live too (the table under its editor must follow):
-    # its forms sit in [data-live-skip], so a tick never touches what is being typed.
+    # An open backend (or a standalone card) keeps the page live too (the table under
+    # its editor must follow): its forms sit in [data-live-skip], so a tick never
+    # touches what is being typed.
+    open_live = row is not None or mhost_alone or bool(qp.get("vol"))
     live = 4 if draining_now else (2 if scan_st.get("running") else
                                    (3 if (host_busy or probing or vol_busy or power_busy)
-                                    else (5 if row is not None else None)))
+                                    else (5 if open_live else None)))
     return HTMLResponse(_page("Backends", body, "backends", refresh=None if static else live),
                         status_code=status)
+
+
+def _new_kind_bar(kind: str) -> str:
+    """"+ New"'s choice: a backend on a box / account you have, or a managed host (a
+    GPU machine AI-Hub rents, starts and stops) — two plain GET links."""
+    items = (("backend", "Backend (LAN box or API account)", "/ui/backends?new=1"),
+             ("managed", "Managed host (rented GPU)", "/ui/backends?mhost_new=1"))
+    return ('<div class="btabs" data-k="newkind">' + "".join(
+        f'<a class="btab{" on" if k == kind else ""}" href="{_esc(h)}">{_esc(lbl)}</a>'
+        for k, lbl, h in items) + "</div>")
 
 
 # Keys a sampling default must never set: they drive routing, streaming, the
@@ -3397,6 +3695,85 @@ def _float_field(raw, label: str, blank: str, minimum: float = 0.0) -> tuple:
     if v is None or not math.isfinite(v) or v < minimum:
         return None, f"{label}: '{s}' is not a number ≥ {minimum:g} (blank = {blank})"
     return v, ""
+
+
+def _apply_power_fields(f: dict, b: dict) -> list:
+    """The power control's three fields of form 'f' onto facet dict 'b' (power.py) →
+    the problems (empty = fine). ONE implementation for the Power tab's Save and the
+    legacy full-field backend Save. Blank 'power ssh' = no power control; the port and
+    the script are kept on their own (a script typed before the host is known is not
+    thrown away); blank/22 port = the default (absent)."""
+    problems = []
+    pssh = (f.get("power_ssh", "") or "").strip()
+    pport_typed = (f.get("power_ssh_port", "") or "").strip()
+    pscript = (f.get("power_script", "") or "").strip()
+    if pssh:
+        b["power_ssh"] = pssh
+        if not power.target_ok(pssh):
+            problems.append(f"power ssh: '{pssh}' is not user@host (plain letters, digits, "
+                            ". _ -; the user is required)")
+    else:
+        b.pop("power_ssh", None)
+    pport, pport_err = _int_field(pport_typed, "power ssh port", "22", minimum=1)
+    if not pport_err and pport is not None and pport > 65535:
+        pport_err = f"power ssh port: '{pport_typed}' is not a port (1–65535)"
+    if pport_err:
+        problems.append(pport_err)
+    if pport is not None and not pport_err and pport != 22:
+        b["power_ssh_port"] = pport
+    else:
+        b.pop("power_ssh_port", None)            # blank/22 = the default
+    if pscript:
+        b["power_script"] = pscript
+        if not power.script_ok(pscript):
+            problems.append(f"power script: '{pscript}' must be an absolute path without "
+                            "spaces, quotes or '..' (it goes into the authorized_keys line)")
+    else:
+        b.pop("power_script", None)
+    return problems
+
+
+async def backend_power_save(request: Request):
+    """The Power tab's Save (POST /ui/backends/power-save): which facet the power
+    control switches + its power ssh / port / script, validated by _apply_power_fields
+    and stored ON THAT FACET (state, keys and host-key pins are keyed by its backend id
+    — nothing moves). Refused (400, the tab's form as typed): a facet that is not one
+    of this backend's _power_facets, and ANOTHER facet while one already carries
+    power_ssh — clear it there first (never two power-controlled facets on one backend
+    through this tab, never keys moved silently). Saved → ?b=<row>&tab=power."""
+    f = await _form(request)
+    rname = (f.get("row", "") or "").strip()
+    row = store.get_backend_host(rname) if (rname and store.is_active()) else None
+    if row is None:
+        return RedirectResponse(_bk_href("", msg=f"no backend named '{rname}' — nothing saved"),
+                                status_code=303)
+    bid = (f.get("facet", "") or "").strip()
+    typed = {k: (f.get(k, "") or "").strip() for k in ("facet", "power_ssh", "power_ssh_port",
+                                                       "power_script")}
+    fac = next((x for x in _power_facets(row) if _bid(x) == bid), None)
+    problems = []
+    if fac is None:
+        problems.append(f"'{bid}' is not a local facet of {rname} — the power control switches "
+                        "a facet with a LAN url that is not on a managed host")
+    else:
+        others = [x for x in row.get("facets") or []
+                  if _bid(x) != bid and str(x.get("power_ssh") or "").strip()]
+        if others:
+            o = others[0]
+            problems.append(f"{_facet_type_label(o.get('type', 'openai'))} · {o.get('name')} "
+                            "already carries this backend's power control — select it, clear "
+                            "power ssh and Save first (its key and host-key pin stay with it)")
+    b = dict(fac or {})
+    if not problems:
+        problems += _apply_power_fields(f, b)
+    if problems:
+        return await _backends_view({"b": rname}, status=400, sel=rname, tab="power",
+                                    forms={"power": _power_form(row, typed, problems[0])})
+    store.upsert_backend(b, host_row=rname)
+    _apply_backends()                       # power_keys_ensure runs on the backend change
+    logger.info(f"ui: backend '{rname}': power control of {bid} saved"
+                + (" (cleared)" if not b.get("power_ssh") else ""))
+    return RedirectResponse(_bk_href(rname, "power"), status_code=303)
 
 
 async def backend_save(request: Request):
@@ -3723,36 +4100,11 @@ async def backend_save(request: Request):
         else:
             b.pop("auth_mode", None)
             b.pop("models", None)
-    # ── power control (power.py), its own group ──
-    # Blank 'power ssh' = no power control. The port and the script are kept on their
-    # own (a script typed before the host is known is not thrown away).
+    # ── power control (power.py), its own group: the legacy full-field POST only —
+    # a facet tab never posts it (_posted_groups); the Power tab saves through
+    # backend_power_save, the same _apply_power_fields
     if "power" in G:
-        pssh = (f.get("power_ssh", "") or "").strip()
-        pport_typed = (f.get("power_ssh_port", "") or "").strip()
-        pscript = (f.get("power_script", "") or "").strip()
-        if pssh:
-            b["power_ssh"] = pssh
-            if not power.target_ok(pssh):
-                problems.append(f"power ssh: '{pssh}' is not user@host (plain letters, digits, "
-                                ". _ -; the user is required)")
-        else:
-            b.pop("power_ssh", None)
-        pport, pport_err = _int_field(pport_typed, "power ssh port", "22", minimum=1)
-        if not pport_err and pport is not None and pport > 65535:
-            pport_err = f"power ssh port: '{pport_typed}' is not a port (1–65535)"
-        if pport_err:
-            problems.append(pport_err)
-        if pport is not None and not pport_err and pport != 22:
-            b["power_ssh_port"] = pport
-        else:
-            b.pop("power_ssh_port", None)            # blank/22 = the default
-        if pscript:
-            b["power_script"] = pscript
-            if not power.script_ok(pscript):
-                problems.append(f"power script: '{pscript}' must be an absolute path without "
-                                "spaces, quotes or '..' (it goes into the authorized_keys line)")
-        else:
-            b.pop("power_script", None)
+        problems += _apply_power_fields(f, b)
     sd, sd_err = ({}, "")
     if "sampling" in G:
         sd, sd_err = _parse_sampling_form(f)
@@ -3863,7 +4215,10 @@ async def _refuse_backend(msg: str, b: dict, f: dict, orig: str, row_name: Optio
     if typed_url and not _facet_managed(b):
         shown["url"] = typed_url                # as typed (a derived-equal one shows blank)
     row = store.get_backend_host(row_name) if row_name else None
-    shape = tuple(g for g in _FACET_GROUPS if g in (groups or set()) and g != "managed")
+    # the groups the re-shown tab carries: never "power" (the Power tab's), "managed"
+    # only for a facet that is attached (a legacy full POST names it for any facet)
+    shape = tuple(g for g in _FACET_GROUPS if g in (groups or set()) and g != "power"
+                  and (g != "managed" or _facet_managed(b)))
     oname, otype = _parse_bid(orig) if orig else (b.get("name"), b.get("type", "openai"))
     key = f"f:{otype}:{oname}"
     form = _facet_form(shown, row or {"name": row_name or ""}, err=msg, raw=f,
@@ -4009,8 +4364,11 @@ async def backend_enable(request: Request):
 # ── Backend power control (power.py): the row's buttons and the form's key/pin ──
 
 def _power_msg(msg: str, bid: str = "") -> RedirectResponse:
-    """A power action's answer → back to the facet's backend and tab, the text as `msg`."""
-    return _facet_back(bid, str(msg))
+    """A power action's answer → back to the facet's backend, Power tab, the text as
+    `msg` (the Backends page when the facet is in no row)."""
+    row = _facet_row(bid)
+    return RedirectResponse(_bk_href(row or "", "power" if row else "", str(msg)),
+                            status_code=303)
 
 
 async def backend_power(request: Request):
@@ -4230,7 +4588,8 @@ def _sync_files_row(alias: str, files, kinds=None, fallback=None) -> str:
             "</details></td></tr>")
 
 
-def _host_sync(k: str, name: str, v: dict, base="/ui/hosts/managed", qkey="host") -> str:
+def _host_sync(k: str, name: str, v: dict, base="/ui/hosts/managed", qkey="host",
+               hidden: str = "") -> str:
     """Model sync of one managed host's ComfyUI: per alias need/have/missing and status, the
     transfers, what the stop will delete, the held and the unknown files."""
     p = v.get("plan") if isinstance(v.get("plan"), dict) else None
@@ -4323,7 +4682,7 @@ def _host_sync(k: str, name: str, v: dict, base="/ui/hosts/managed", qkey="host"
             f'<details data-k="{_esc(k)}-unknown-sync"><summary>unknown files on the {"instance" if qkey == "host" else "volume"}: {n}, '
             f"{_gb1(ub)} GB (never deleted automatically)</summary>"
             f'<form method="post" action="{_esc(base)}/delete-unknown">'
-            f'<input type="hidden" name="{_esc(qkey)}" value="{_esc(name)}">'
+            f'<input type="hidden" name="{_esc(qkey)}" value="{_esc(name)}">{hidden}'
             f"<table><tr><th>file</th><th>size</th></tr>{ur}</table>"
             f'<button type="submit" class="btn danger sm" '
             f'data-confirm="{_esc(confirm)}" '
@@ -4502,10 +4861,12 @@ def _vcpu_fact(resolved, option) -> str:
     return f"{_esc(option)} vCPU"
 
 
-def _host_card(name: str, v: dict) -> str:
+def _host_card(name: str, v: dict, row: str = "") -> str:
     """One managed host's lifecycle card: phase, cost, snapshot, the service table, the
     model sync, the log. Every row carries a `data-k` (the live morph matches by key),
-    and nothing here needs a script."""
+    and nothing here needs a script. 'row' = the backend row that IS this host (its
+    Managed host tab shows the card): its "+ … on this host" buttons add an ATTACHED
+    facet there (POST /ui/backends/facet-add); without a row they are not offered."""
     k = f"host-{name}"
     phase, op = str(v.get("phase") or "off"), v.get("op")
     prov = _provider_name(v.get("provider"))
@@ -4655,18 +5016,22 @@ def _host_card(name: str, v: dict) -> str:
         rows.append(f'<ul class="hint" data-k="{_esc(k)}-check" '
                     f'style="list-style:none;padding-left:0;margin:4px 0">{li}</ul>')
     rows.append(f'<div data-k="{_esc(k)}-svcblock">{_svc_table(k, name, v)}</div>')
-    # GET views (the new-backend form, pre-filled) — never actions; one ComfyUI per host
+    # POSTs: a new DISABLED facet of the row, attached to this host (backend_facet_add →
+    # _add_managed_facet, with _managed_host_problems' checks); one ComfyUI per host
     has_comfy = any(isinstance(x, dict) and x.get("type") == "comfyui"
                     for x in (v.get("services") or {}).values()) \
         if isinstance(v.get("services"), dict) else False
     add = ""
-    if not has_comfy:
-        add += _btn("+ ComfyUI on this host",
-                    f"/ui/backends?new=1&type=comfyui&host={_q(name)}", "secondary", sm=True,
-                    title=f"A new ComfyUI backend running on {name}")
-    add += _btn("+ OpenAI-compatible service on this host",
-                f"/ui/backends?new=1&type=openai&host={_q(name)}", "secondary", sm=True,
-                title=f"A new OpenAI-compatible server (vLLM, llama-swap …) running on {name}")
+    if row:
+        fa = f"/ui/backends/facet-add?b={_q(row)}&type="
+        if not has_comfy:
+            add += _btn("+ ComfyUI on this host", fa + "comfyui", "secondary", sm=True,
+                        title=f"A new ComfyUI service running on {name} (created disabled; "
+                              "its tab opens)")
+        add += _btn("+ OpenAI-compatible service on this host", fa + "openai", "secondary",
+                    sm=True,
+                    title=f"A new OpenAI-compatible server (vLLM, llama-swap …) running on "
+                          f"{name} (created disabled; set its start command in its tab)")
     rows.append(f'<div class="tacts" data-k="{_esc(k)}-addsvc">{add}</div>')
     for na in (v.get("not_attachable") or []):
         if not isinstance(na, dict) or not na.get("bid"):
@@ -4716,8 +5081,6 @@ def _host_card(name: str, v: dict) -> str:
                      confirm=f"Forget {', '.join(uu)}? Only if none of them is {name}'s instance "
                              "— a forgotten one of ours bills on unseen.",
                      title="These instances are not this host's")
-    acts += _btn("Settings", f"/ui/backends?mhost={q}", "secondary", sm=True,
-                 title="Provider options of this host (what to rent at Start)")
     del_note = ""
     if phase == "off" and not op:
         try:
@@ -4730,7 +5093,8 @@ def _host_card(name: str, v: dict) -> str:
         else:
             acts += _btn("Delete", f"/ui/hosts/managed/delete?host={q}", "danger", sm=True,
                          confirm=f"Delete the managed host {name}? Its state goes; its "
-                                 f"READY snapshots bill on at {prov} until deleted by hand.",
+                                 f"READY snapshots bill on at {prov} until deleted by hand. "
+                                 f"The backend {row or name} stays as a normal backend.",
                          title="Remove this host (only while off and no backend names it)")
     rows.append(f'<div class="tacts" data-k="{_esc(k)}-acts">{acts}</div>{why_html}{del_note}')
     log = [str(x) for x in (v.get("log") or [])][-_HOST_LOG_LINES:]
@@ -4995,8 +5359,8 @@ def _orphan_snaps_block() -> str:
 # lives in Server → API Keys since 2026-10-01). A constant, rendered raw (its only markup
 # is that link — and _esc would turn its ' into &#x27;).
 _MHOST_GUIDE = ("<a href='/ui/server?sub=keys'>1. Enter the provider's API token (Server → "
-                "API Keys)</a> · 2. + Managed host (what to rent) · "
-                "3. Add a backend on the host's card · 4. Start")
+                "API Keys)</a> · 2. + New → managed host (what to rent) · "
+                "3. Add a service on the host's card (or + service) · 4. Start")
 
 
 # The LAN model source and the model-sync catalog are the GATEWAY's (one for every
@@ -5006,17 +5370,45 @@ _MHOST_MODELS = ('<p class="muted" data-k="hosts-models">LAN model source and mo
                  'catalog: <a href="/ui/server?sub=models">Server → Models</a></p>')
 
 
-def _runpod_volumes_section(views: list) -> str:
-    """Keep idle volumes visible because their provisioned space still bills."""
-    return ('<div class="grouphdr">RunPod volumes</div>'
-            '<p class="hint">AI-Hub creates and grows network volumes, then syncs the models their backends need.</p>'
-            + _btn("+ Volume", "/ui/backends?vol_new=1")
-            + "".join(_volume_card(n, v) for n, v in views))
+def _runpod_volume_block(fac: dict, form: Optional[str] = None) -> str:
+    """A RunPod facet tab's volume block (backends v2 phase 5b), below its form: the
+    card of the volume it uses (live, outside any form — sync state, transfers, actions)
+    and that volume's own form (edit the start size / limit), under data-live-skip; a
+    facet without a volume gets the "create a volume" form instead (choosing one is the
+    facet form's 'volume' select above). A volume is its own record shared by name —
+    nothing here links, changes or deletes it as a side effect of the facet."""
+    bid = _bid(fac)
+    k = _pid(bid)
+    vol = str(fac.get("volume") or "").strip()
+    head = '<div class="grouphdr">RunPod volume</div>'
+    if vol:
+        vv = _volume_view(vol)
+        if vv is None:
+            live = (f"<p class='bad'>Volume <code>{_esc(vol)}</code> does not exist — choose "
+                    "another one above (or none) and Save.</p>")
+            edit = ""
+        else:
+            live = _volume_card(vol, dict(vv), bid=bid)
+            edit = form or _volume_form(dict(vv, name=vol, new=False, current_gb=vv.get("size_gb"),
+                                             size_gb=vv.get("start_size_gb", vv.get("size_gb"))),
+                                        bid=bid)
+    else:
+        live = ("<p class='hint'>No volume: aliases run ungated. AI-Hub creates and grows a "
+                "network volume and syncs the models this facet's aliases need — choose one in "
+                "<b>volume</b> above and Save, or create one here (it is used once selected "
+                "there).</p>")
+        edit = form or _volume_form({"new": True}, bid=bid)
+    return (f'<div data-k="rpvol-{k}">{head}{live}</div>'
+            + (f'<div data-live-skip data-k="rpvform-{k}">{edit}</div>' if edit else ""))
 
 
-def _volume_card(name: str, v: dict) -> str:
-    """Show billing and the missing prerequisites before offering volume actions."""
+def _volume_card(name: str, v: dict, bid: str = "") -> str:
+    """Show billing and the missing prerequisites before offering volume actions.
+    'bid' = the RunPod facet whose tab shows it (its actions come back there, and its
+    edit form sits right below — no Edit link); blank = the standalone view (?vol=)."""
     k = "volume-" + name
+    bq = f"&bid={_q(bid)}" if bid else ""
+    hid = f'<input type="hidden" name="bid" value="{_esc(bid)}">' if bid else ""
     size = v.get("size_gb", 0) or 0
     # before the create RunPod bills nothing: say so instead of "0 GB · $0.00/month"
     sizes = (f'{_esc(size)} GB / {_esc(v.get("max_size_gb", "?"))} GB limit · '
@@ -5040,7 +5432,7 @@ def _volume_card(name: str, v: dict) -> str:
     if isinstance(v.get("plan"), dict) and v["plan"] or v.get("transfers") or v.get("sync_error"):
         sync_view = dict(v, plan=dict(v.get("plan") or {}))
         sync_view["plan"]["unknown"] = list(sync_view["plan"].get("unknown") or []) + list(v.get("leftovers") or [])
-        out += _host_sync(k, name, sync_view, base="/ui/volumes", qkey="vol")
+        out += _host_sync(k, name, sync_view, base="/ui/volumes", qkey="vol", hidden=hid)
     job = v.get("fetch_job")
     if job:
         out += f'<p data-k="{_esc(k)}-job">Fetch job: {_esc(job.get("id", ""))}</p>'
@@ -5049,9 +5441,8 @@ def _volume_card(name: str, v: dict) -> str:
         out += '<p class="bad">deleted outside AI-Hub?</p>'
     confirm = f"Re-create {name}? A NEW, EMPTY volume of {size} GB will be billed." if gone else ""
     out += ('<div class="tacts">'
-            + _btn("Edit", "/ui/backends?vol_edit=" + _q(name), "secondary", sm=True)
             + _btn("Re-create volume" if gone else "Sync now",
-                   "/ui/volumes/sync?vol=" + _q(name) + ("&recreate=1" if gone else ""),
+                   "/ui/volumes/sync?vol=" + _q(name) + ("&recreate=1" if gone else "") + bq,
                    confirm=confirm, sm=True))
     if not v.get("backends"):
         out += (f'<form method="post" action="/ui/volumes/delete?vol={_q(name)}" data-guard>'
@@ -5061,8 +5452,10 @@ def _volume_card(name: str, v: dict) -> str:
     return out + '</div></div>'
 
 
-def _volume_form(entry: dict, err: str = "") -> str:
-    """Keep invalid text on refusals; a disabled DC also submits its hidden value."""
+def _volume_form(entry: dict, err: str = "", bid: str = "") -> str:
+    """Keep invalid text on refusals; a disabled DC also submits its hidden value.
+    'bid' = the RunPod facet whose tab carries the form (hidden: the Save comes back to
+    that tab; no Cancel there)."""
     new = bool(entry.get("new", True))
     name = entry.get("name", "")
     dc = entry.get("datacenter", entry.get("dc", "EU-RO-1"))
@@ -5080,10 +5473,13 @@ def _volume_form(entry: dict, err: str = "") -> str:
                     + f'<input type="hidden" name="datacenter" value="{_esc(dc)}">')
         # created: the sync grows it; the start size is kept (main ignores a change)
         size_input = size_input.replace('<input ', '<input readonly ', 1)
-    return ('<form method="post" action="/ui/volumes/save" data-guard>'
+    return _scope_ids('<form method="post" action="/ui/volumes/save" data-guard>'
             + ('<input type="hidden" name="new" value="1">' if new else '')
-            + f'<div class="formbar"><h2>{"New RunPod volume" if new else "RunPod volume"}</h2>'
-            + _btn("Save", submit=True) + _btn("Cancel", "/ui/backends", "secondary") + '</div>'
+            + (f'<input type="hidden" name="bid" value="{_esc(bid)}">' if bid else '')
+            + (f'<div class="formbar"><h3>{"Create a volume" if new else "Volume " + _esc(name)}</h3>'
+               + _btn("Create" if new else "Save", submit=True) + '</div>' if bid else
+               f'<div class="formbar"><h2>{"New RunPod volume" if new else "RunPod volume"}</h2>'
+               + _btn("Save", submit=True) + _btn("Cancel", "/ui/backends", "secondary") + '</div>')
             + _form_err(err) + _field("name", name_input)
             + _field("datacenter", dc_input)
             + _field("size GB", size_input,
@@ -5091,14 +5487,27 @@ def _volume_form(entry: dict, err: str = "") -> str:
                            f"{_esc(entry.get('current_gb', '?'))} GB)" if locked
                            else "10…4000; volumes only grow."))
             + _field("max size GB", _inp("max_size_gb", entry.get("max_size_gb", 200)), hint="Required ceiling for automatic growth, up to 4000 GB.")
-            + '</form>')
+            + '</form>', "v" + _pid(bid or name or "new"))
+
+
+def _vol_back(bid: str, msg: str, vol: str = "") -> RedirectResponse:
+    """A volume action's answer → the RunPod facet tab it came from ('bid'), else the
+    standalone volume view (?vol=, while the volume exists), else the Backends page."""
+    if bid and _facet_row(bid):
+        return _facet_back(bid, msg)
+    if vol and _volume_view(vol) is not None:
+        return RedirectResponse(f"/ui/backends?vol={_q(vol)}&msg=" + _q(str(msg)[:600]),
+                                status_code=303)
+    return RedirectResponse("/ui/backends?msg=" + _q(str(msg)[:600]), status_code=303)
 
 
 async def volume_save(request: Request):
-    """Validate before storing so a refused save returns the operator's full input."""
+    """Validate before storing so a refused save returns the operator's full input — on
+    the RunPod facet tab it came from (hidden 'bid'), else as the standalone form."""
     f = await _form(request)
     name = (f.get("name") or "").strip()
     new = bool(f.get("new"))
+    bid = (f.get("bid") or request.query_params.get("bid") or "").strip()
     entry = {k: f.get(k, "") for k in ("datacenter", "size_gb", "max_size_gb")}
     normalized = dict(entry)
     for k in ("size_gb", "max_size_gb"):
@@ -5113,26 +5522,36 @@ async def volume_save(request: Request):
     if why:
         shown = dict(_volume_view(name) or {}) if not new else {}
         shown.update(entry, name=f.get("name", ""), new=new)
+        row = _facet_row(bid) if bid else None
+        if row:
+            n, t = _parse_bid(bid)
+            key = f"f:{t}:{n}"
+            return await _backends_view({"b": row}, status=400, sel=row, tab=key,
+                                        forms={"vol:" + key: _volume_form(shown, why, bid=bid)})
         return await _backends_view(request.query_params, detail=_volume_form(shown, why), status=400)
-    return _hosts_msg(f"RunPod volume {name} saved")
+    return _vol_back(bid, f"RunPod volume {name} saved"
+                     + (" — select it in the facet's volume field and Save to use it"
+                        if new and bid else ""), name)
 
 
 async def volume_sync(request: Request):
     f = await _form(request)
     name = (f.get("vol") or request.query_params.get("vol") or "").strip()
+    bid = (f.get("bid") or request.query_params.get("bid") or "").strip()
     recreate = (f.get("recreate") or request.query_params.get("recreate")) == "1"
     why = await _volume_sync_now(name, recreate=recreate) if _volume_sync_now else "volume sync unavailable"
-    return _hosts_msg(why or f"RunPod volume {name}: sync requested")
+    return _vol_back(bid, why or f"RunPod volume {name}: sync requested", name)
 
 
 async def volume_delete_unknown(request: Request):
     """The controller checks ticked paths against a fresh plan before deleting."""
     f = await _form_multi(request)
     name = ((f.get("vol") or [""])[-1] or request.query_params.get("vol") or "").strip()
+    bid = ((f.get("bid") or [""])[-1] or request.query_params.get("bid") or "").strip()
     paths = [p for p in f.get("path") or [] if p]
     why = (await _volume_delete_unknown(name, paths) if paths and _volume_delete_unknown
            else "no file ticked or volume sync unavailable")
-    return _hosts_msg(why or f"RunPod volume {name}: unknown files deleted")
+    return _vol_back(bid, why or f"RunPod volume {name}: unknown files deleted", name)
 
 
 async def volume_delete(request: Request):
@@ -5146,30 +5565,32 @@ async def volume_delete(request: Request):
     else:
         why = await _delete_volume(name) if _delete_volume else "volumes cannot be deleted here"
     if why:
-        return await _backends_view({}, notice=why, status=400)
-    return _hosts_msg(f"RunPod volume {name} deleted")
+        qp = {"vol": name} if name and _volume_view(name) is not None else {}
+        return await _backends_view(qp, notice=why, status=400)
+    return RedirectResponse("/ui/backends?msg=" + _q(f"RunPod volume {name} deleted"),
+                            status_code=303)
 
 
-def _managed_hosts_section(views: list) -> str:
-    """The Hosts area's managed hosts, ALWAYS rendered (the order is token → host, so
-    the guide cannot wait for a host): the 4-step guide (step 1 links to Server → API
-    Keys, where the provider tokens and the HF token live), the pointer to Server →
-    Models (LAN model source, catalog), "+ Managed host", one lifecycle card per host
-    and the orphaned snapshots (with hosts) — per-host things only."""
-    cards = "".join(_host_card(n, v) for n, v in views)
-    intro = ("" if views else
-             "<p class='hint'>A managed host is a rented GPU machine the gateway starts and "
-             "stops for you (its <b>provider</b>, such as Thunder Compute). "
-             "Backends run on it by naming it as their host.</p>")
-    extra = _orphan_snaps_block() if views else ""
-    # not `.bar`: that one is sticky, and a second sticky bar would slide over the list's
-    return ('<div data-sk="mhosts"><div class="grouphdr" style="margin-top:18px">Managed '
-            f'hosts</div><p class="hint" data-k="hosts-guide">{_MHOST_GUIDE}</p>'
-            + _MHOST_MODELS
-            + '<div style="display:flex;align-items:center;gap:14px;margin-top:10px">'
-            '<div style="flex:1"></div>'
-            f'{_btn("+ Managed host", "/ui/backends?mhost_new=1", sm=True)}</div>'
-            f"{intro}{cards}{extra}</div>")
+def _managed_tab(row: dict, form: Optional[str] = None) -> str:
+    """A managed host's backend → its Managed host tab (backends v2 phase 5b): live, the
+    setup guide, the pointer to Server → Models, the host card (_host_card: phase,
+    start/stop/forget/delete, the service table, model sync, the cost guard — its keys
+    and actions unchanged) and the orphaned snapshots; under data-live-skip the host's
+    settings form (_managed_host_form, its own Save)."""
+    name = str(row.get("name") or "")
+    mname = str(row.get("managed") or "")
+    try:
+        v = _host_view(mname)
+    except Exception as e:                              # noqa: BLE001 — a card, not the tab
+        logger.warning(f"ui: host view {mname!r} failed: {type(e).__name__}: {e}")
+        v = None
+    card = (_host_card(mname, v, row=name) if isinstance(v, dict) else
+            f'<p class="bad" data-k="host-{_esc(mname)}-none">Managed host {_esc(mname)} has no '
+            "controller view right now (store unreadable, or the gateway is starting).</p>")
+    live = (f'<div data-k="mtab-{_pid(name)}"><p class="hint" data-k="hosts-guide">{_MHOST_GUIDE}</p>'
+            + _MHOST_MODELS + card + _orphan_snaps_block() + "</div>")
+    f = form or _managed_host_form(mname, new=False, embedded=True)
+    return live + f'<div data-live-skip data-k="mform-{_pid(name)}">{f}</div>'
 
 
 # A new host's textarea pre-filled from a file (provider kind, option key) → text: the
@@ -5214,7 +5635,7 @@ def _blank_labels(kind: str, mod, values: dict) -> dict:
 
 
 def _managed_host_form(name: str = "", new: bool = True, provider: str = "",
-                       typed: Optional[dict] = None, err: str = "") -> str:
+                       typed: Optional[dict] = None, err: str = "", embedded: bool = False) -> str:
     """The managed-host form. New: name, **Provider** (one of hostapi.PROVIDERS)
     and its options; an existing host has neither a name field (R-W5: the name is the
     identity of its state and snapshots) nor a provider choice (its state belongs to the
@@ -5222,7 +5643,8 @@ def _managed_host_form(name: str = "", new: bool = True, provider: str = "",
     (as the form sent them) wins, then the stored options, then the field default —
     under "What to rent at Start". No token field: the token is the PROVIDER's (its row
     above the cards). The form opens by saying that AI-Hub creates and deletes the
-    instance itself; a new host's name is pre-filled with the first free `<kind>-<n>`."""
+    instance itself; a new host's name is pre-filled with the first free `<kind>-<n>`.
+    'embedded' = inside the backend's Managed host tab (an h3 head, no Cancel)."""
     typed = typed or {}
     v = None if new else _host_view(name)
     if not new and v is None:
@@ -5237,8 +5659,10 @@ def _managed_host_form(name: str = "", new: bool = True, provider: str = "",
     out = ('<form action="/ui/hosts/managed/save" method="post" data-guard>'
            + ('<input type="hidden" name="new" value="1">' if new else
               f'<input type="hidden" name="host" value="{_esc(name)}">')
-           + f'<div class="formbar"><h2>{_esc(head)}</h2>'
-           f'{_btn("Save", submit=True)}{_btn("Cancel", "/ui/backends", "secondary")}</div>'
+           + (f'<div class="formbar"><h3>Settings · what to rent</h3>{_btn("Save", submit=True)}</div>'
+              if embedded else
+              f'<div class="formbar"><h2>{_esc(head)}</h2>'
+              f'{_btn("Save", submit=True)}{_btn("Cancel", "/ui/backends", "secondary")}</div>')
            + _form_err(err)
            # the operator test of 2026-09-30 created the instance by hand first: say who
            # creates it, before anything else
@@ -5291,17 +5715,19 @@ def _managed_host_form(name: str = "", new: bool = True, provider: str = "",
             out += _field(fld.get("label") or key,
                           _option_control(fld, values[key], blanks.get(key, "")),
                           hint=fld.get("hint") or "")
-    out += ("<p class='hint'>Label and GPU policy of this box: its row in "
-            "<b>Hosts · GPU policy</b>.</p></form>")
-    return out
+    out += ("<p class='hint'>Label and GPU policy of this box: the backend's "
+            "<b>General</b> tab.</p></form>")
+    return _scope_ids(out, "m" + _pid(name or "new")) if embedded else out
 
 
 async def managed_host_save(request: Request):
     """Create or update a managed host through `main.save_managed_host` (its refusal
     rules: the name, R-W6 collisions, the provider, `options_of`). What the form typed
     goes over as typed — main validates and stores the normalized options — and a
-    refusal is a 400 with the form exactly as typed. No token here: it is the
-    provider's (Server → API Keys, `server_provider_token`)."""
+    refusal is a 400 with the form exactly as typed (a new host's in the detail pane,
+    an existing one's on its backend's Managed host tab). No token here: it is the
+    provider's (Server → API Keys, `server_provider_token`). Saved → the host's
+    backend (store.set_managed_host links/creates its row), Managed host tab."""
     f = await _form(request)
     new = bool(f.get("new"))
     name = (f.get("host") or "").strip()
@@ -5316,20 +5742,29 @@ async def managed_host_save(request: Request):
         except Exception as e:                          # noqa: BLE001 — refused, not a 500
             why = f"not saved: {type(e).__name__}: {e}"
     if why:
+        row = None if new else _mhost_row(name)
+        if row:
+            form = _managed_host_form(name, new=False, provider=kind, typed=opts, err=why,
+                                      embedded=True)
+            return await _backends_view({"b": row}, status=400, sel=row, tab="managed",
+                                        forms={"managed": form})
         form = _managed_host_form(name, new=new, provider=kind, typed=opts, err=why)
-        return await _backends_view(request.query_params, detail=form, status=400)
+        return await _backends_view({"mhost_new": "1"} if new else request.query_params,
+                                    detail=form, status=400)
     logger.info(f"ui: managed host {name!r} {'created' if new else 'saved'} (provider {kind})")
-    return _hosts_msg(f"managed host {name} saved" + (" (new)" if new else ""))
+    return _mhost_back(name, f"managed host {name} saved" + (" (new)" if new else ""))
 
 
 async def managed_host_delete(request: Request):
     """Delete a managed host — only while `main.managed_host_delete_refusal` has nothing
     against it (R-W5: off, no snapshot being taken, no backend naming it). A refusal is a
-    400 naming the reason; nothing is deleted."""
+    400 naming the reason on its Managed host tab; nothing is deleted. Deleted: its
+    backend row stays as a normal backend (unlinked) → back to that row's General tab."""
     f = await _form(request)
     name = (f.get("host") or request.query_params.get("host") or "").strip()
     if not name:
         return _hosts_msg("no managed host named")
+    row = _mhost_row(name)                 # found by its link BEFORE the delete unlinks it
     if _delete_managed_host is None:
         why = "managed hosts cannot be deleted here"
     else:
@@ -5339,9 +5774,15 @@ async def managed_host_delete(request: Request):
             why = f"not deleted: {type(e).__name__}: {e}"
     if why:
         logger.info(f"ui: managed host delete {name!r} refused: {why}")
+        if row:
+            return await _backends_view({"b": row}, notice=f"{name}: not deleted — {why}",
+                                        status=400, sel=row, tab="managed")
         return await _backends_view({}, notice=f"{name}: not deleted — {why}", status=400)
     logger.info(f"ui: managed host {name!r} deleted")
-    return _hosts_msg(f"managed host {name} deleted")
+    msg = f"managed host {name} deleted" + (f" — {row} stays as a normal backend" if row else "")
+    if row and store.is_active() and store.get_backend_host(row) is not None:
+        return RedirectResponse(_bk_href(row, "general", msg), status_code=303)
+    return _hosts_msg(msg)
 
 
 def _hosts_msg(msg: str) -> RedirectResponse:
@@ -5357,7 +5798,7 @@ def _models_msg(msg: str) -> RedirectResponse:
 async def _host_post(request: Request, action: str, per_service: bool = False):
     """A card action: the host as form field `host` (or in the query, which is how the
     buttons on the page's action form carry it), a service's backend id as `bid`; the
-    controller's answer comes back to the Backends tab as `?msg=`."""
+    controller's answer comes back to the host's backend, Managed host tab, as `?msg=`."""
     f = await _form(request)
     name = (f.get("host") or request.query_params.get("host") or "").strip()
     bid = (f.get("bid") or request.query_params.get("bid") or "").strip()
@@ -5373,7 +5814,7 @@ async def _host_post(request: Request, action: str, per_service: bool = False):
         except Exception as e:                          # noqa: BLE001 — say it, don't 500
             msg = f"{name}: {action} failed: {type(e).__name__}: {e}"
     logger.info(f"ui: host {action} {name!r}{f' {bid}' if bid else ''} → {msg}")
-    return _hosts_msg(msg)
+    return _mhost_back(name, msg)
 
 
 async def managed_host_start(request: Request):
@@ -5418,7 +5859,7 @@ async def managed_host_delete_unknown(request: Request):
         except Exception as e:                          # noqa: BLE001
             msg = f"{name}: delete failed: {type(e).__name__}: {e}"
     logger.info(f"ui: host delete-unknown {name!r} ({len(paths)} path(s)) → {msg}")
-    return _hosts_msg(msg)
+    return _mhost_back(name, msg)
 
 
 async def hosts_modelsrc_scan(request: Request):
@@ -13652,6 +14093,7 @@ def register(app) -> None:
     app.add_api_route("/ui/backends/power-key", backend_power_key, methods=["POST"])
     app.add_api_route("/ui/backends/power-scan", backend_power_scan, methods=["POST"])
     app.add_api_route("/ui/backends/power-pin", backend_power_pin, methods=["POST"])
+    app.add_api_route("/ui/backends/power-save", backend_power_save, methods=["POST"])
     app.add_api_route("/ui/volumes/save", volume_save, methods=["POST"])
     app.add_api_route("/ui/volumes/sync", volume_sync, methods=["POST"])
     app.add_api_route("/ui/volumes/delete-unknown", volume_delete_unknown, methods=["POST"])
