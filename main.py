@@ -5473,9 +5473,11 @@ async def run_generation(body: dict, request: Request,
             adapter = backend_adapters.get(backend_id(backend))
             catalog = getattr(adapter, "model_catalogs", {})
             endpoint = mod.endpoint_of(c0)
-            if kind in ("venice", "wiro", "lulabs") and not catalog:
+            if not catalog:
                 # No snapshot YET (a key/URL change starts a fresh adapter; a failed
                 # refresh clears it) — the gateway's state, not the client's input.
+                # Every composite account (NanoGPT included: it used to fall through
+                # to a job its adapter then refused).
                 raise HTTPException(503, f"{mod.VENDOR} catalog is not discovered yet — retry shortly",
                                     headers={"Retry-After": "30"})
             if catalog and c0.get("model") not in catalog.get(endpoint, {}):
@@ -6575,6 +6577,10 @@ def _cloud_info(b: dict) -> dict:
         return info
     info.update({"credits": getattr(ad, "credits", None),
                  "credits_at": int(getattr(ad, "credits_at", 0) or 0) or None})
+    sides = getattr(ad, "side_counts", None)
+    if b.get("type") in adapters.DYNAMIC_CATALOG_TYPES and callable(sides):
+        # a composite account's two sides: ids the last snapshot published per side
+        info["catalog_sides"] = sides()
     return info
 
 

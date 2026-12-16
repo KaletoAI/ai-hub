@@ -312,8 +312,12 @@ class NanoAliases(_Fixture):
     def test_openai_images_refuses_invalid_count_and_excess_refs(self):
         """A malformed count must not be truncated into a different paid generation."""
         routes = [(self.backend, self.cand)]
+        # a published snapshot that lists the model: without one, main's preflight is a 503
+        ad = adapters.NanoGPTMediaAdapter(self.backend, main.adapter_ctx)
+        ad.model_catalogs = {"images": {self.cand["model"]: {}}}
         with patch.object(main, "_gen_pick", AsyncMock(return_value=(routes, False, None))), \
-                patch.object(main, "get_gen_routes", return_value=routes):
+                patch.object(main, "get_gen_routes", return_value=routes), \
+                patch.dict(main.backend_adapters, {main.backend_id(self.backend): ad}):
             for extra in ({"n": 1.5}, {"n": 0}, {"n": True},
                           {"ref_images": ["not-fetched"] * 17}):
                 with self.subTest(extra=extra):
@@ -342,6 +346,8 @@ class NanoAliases(_Fixture):
         self.cand[nanogpt.KIND]["options"] = {"n": 2, "resolution": "2k"}
         backend = {**self.backend, "url": "https://provider.test/api"}
         ad = adapters.NanoGPTMediaAdapter(backend, main.adapter_ctx)
+        # the snapshot lists the model: an EMPTY catalog refuses before any paid submit
+        ad.model_catalogs = {"images": {self.cand["model"]: {}}}
         routes = [(backend, self.cand)]
 
         def provider(request):

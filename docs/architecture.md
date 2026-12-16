@@ -151,7 +151,8 @@ cause, and a 429/5xx proves nothing — learning from it would switch caching of
 until restart. Any other status, or a body without breakpoints, is never retried;
 the 400 never triggers failover. The verdict is memory-only (a restart re-learns it
 with one extra 400) and survives a settings save via `adopt_state` (URL unchanged;
-composite accounts pass it on to their `_text` adapter). An `anthropic` backend
+composite accounts pass it on to their `_text` adapter — for the same account only,
+except Venice, whose verdict follows the URL alone: `VERDICT_NEEDS_ACCOUNT`). An `anthropic` backend
 never enters this path. `test_prompt_cache_auto.py`.
 `_client_credential` separates gateway auth from a Claude Code seat login:
 `x-ai-hub-key: Bearer <gateway key>` wins over Authorization/x-api-key, including
@@ -585,6 +586,34 @@ Flat-subscription uncertain submits carry `create_unconfirmed` for diagnosis, bu
 a per-task bill for ArliAI. `test_run_job_failover.py` checks that this remains
 final without self-retries or another candidate, alongside the paid-task guard.
 
+**Composite accounts — `CompositeAccount`** (phase 8). NanoGPT, Venice, wiro and LU Labs
+are ONE generic class, `adapters.CompositeAccount(BackendAdapter)`; `NanoGPTAdapter`,
+`VeniceAdapter`, `WiroAdapter`, `LuLabsAdapter` are thin subclasses under the same names
+and `ADAPTERS` keys, so `GEN_/CLOUD_/BILLING_TYPES` and `DYNAMIC_CATALOG_TYPES` are
+unchanged. One account = one stored facet, one `type:name` bid, one key, one in-flight
+pool, one snapshot; splitting it into a text and a media facet was rejected (double cap,
+grants, and a chance to bill twice). The class owns: `_fetch_all` (text + media
+`_fetch_snapshot` in one gather; Venice overrides it with its nine GETs + account info),
+`discover` (pending keeps the published snapshot, failure clears every callable catalog
+and keeps `display_media_catalogs`), `_publish_catalogs` (`TEXT_KINDS` → `_text`,
+`mod.ENDPOINTS` → `_media` and the display copy), `adopt_state` (refused unless
+`ACCOUNT_KEYS` match — wiro adds `media_url`; re-filters through `_refilter`: NanoGPT
+re-normalizes text prices, Venice uses `VeniceTextAdapter._filtered`; `_adopt_account`:
+Venice's `account_info`), `_composite_chat_dispatch` (per-vendor settings, each vendor
+exactly as before: `CHAT_GATE=False` NanoGPT forwards every text-side call unchecked —
+after a restart the route index is seeded from the persisted model cache, so a chat call
+is routable BEFORE the first, slow snapshot and must work; `SNAPSHOT_503` wiro/LU: no
+snapshot → 503 + Retry-After; Venice has none, so before its first snapshot a catalog id
+is a 400 and a `models_extra` id is forwarded; `CHAT_ONLY` wiro/LU: chat paths only;
+Venice: the path picks text/tts/embedding; an id outside that catalog and `models_extra`
+→ 400), `generate`
+(the account's own catalog check: a missing model OR an empty catalog is a
+`mod.INPUT_ERROR` before any request — NanoGPT's media side used to skip it on an empty
+catalog), `cancel` (→ media side) and `side_counts()` (distinct ids per side, published as
+`catalog_sides` by `main._cloud_info` for the console). `main.run_generation`'s "not
+discovered yet → 503" preflight covers every composite type (NanoGPT used to fall through
+to a job its adapter refused). `test_composite_account.py`.
+
 `NanoGPTAdapter` is the only registered `nanogpt` backend: its OpenAI text and
 cloud-media protocol components share the same backend dictionary, injected
 context and `nanogpt:<name>` accounting identity. All six discovery requests run
@@ -702,7 +731,8 @@ job DB/blob paths even when initialization was deferred on a text-only gateway.
 accounts on the NanoGPT pattern: an internal `OpenAIAdapter` subclass for chat and a
 `CloudTaskAdapter` subclass for media share one bid/in-flight pool and publish one
 snapshot (`text` + the media endpoints); a failed refresh clears callable catalogs
-and keeps the display copy. `_composite_chat_dispatch`: chat paths only (speech/embeddings → 400), a non-chat id
+and keeps the display copy (both are `CompositeAccount` subclasses, see above).
+`_composite_chat_dispatch` with `CHAT_ONLY`: chat paths only (speech/embeddings → 400), a non-chat id
 is a 400, no snapshot yet → 503 + Retry-After. wiro discovery pages
 `Tool/List` (public — no account headers) until a short page and asks the LLM
 endpoint `/v1/models?limit=1000` (its default page is small). wiro chat sends
@@ -737,8 +767,9 @@ sniffed, and handed to the base run as an in-memory
 files. A lost result after the paid job is `CloudArtifactLost` (never failover-class).
 Poll bodies are redacted before parsing (the job error lands on the job row).
 
-`VeniceAdapter` (`type: venice`) inherits OpenAI dispatch and composes an internal
-`VeniceMediaAdapter`, sharing `venice:<name>` slots with chat, TTS and embeddings.
+`VeniceAdapter` (`type: venice`) is a `CompositeAccount`: its text side
+`VeniceTextAdapter(OpenAIAdapter)` (OpenAI dispatch, `model_spec` pricing, `_filtered` with
+`serverless_only`) and its `VeniceMediaAdapter` share `venice:<name>` slots.
 Nine unique `/v1/models?type=...` GETs publish one atomic catalog snapshot; speech
 and transcription job inventories reuse the TTS/ASR responses. Pending refreshes
 retain the last complete snapshot; failures clear callable metadata but keep the
@@ -1867,7 +1898,13 @@ has two of that type or it differs from the row) and a `+` (`/ui/backends/facet-
 POST; on a managed row "+ service" offering comfyui/openai only) — each tab ITS OWN
 form inside a `data-live-skip` subtree, the status blocks (`_facet_status`: badges,
 routing, the drain/cancel/bring-online actions — respecting the power lock —, restart
-ComfyUI, RunPod probe) and the facets table outside it and keyed. A RunPod facet's tab
+ComfyUI, RunPod probe) and the facets table outside it and keyed. A composite account
+(`DYNAMIC_CATALOG_TYPES`) stays ONE facet with ONE table symbol; its form heads two
+`fieldset.tblock` sections, **Chat** (llm + sampling) and **Media** (cloud) — every field
+still rendered, nothing new stored — and its status block shows one badge per side
+(`_side_badges`, from `catalog_sides`; an empty side of a healthy account is warn), so
+"chat works, media catalog empty" is visible; the table tooltip carries the same counts
+(`_side_fact` in `_facet_facts`). A RunPod facet's tab
 carries, below its form, its volume (`_runpod_volume_block`: the volume's card, live,
 and its own form, `/ui/volumes/save` with hidden `bid`; no volume → "Create a volume",
 used once chosen in the facet's `volume` select). Volume actions come back to that
@@ -3993,6 +4030,17 @@ Every test file also says this in its own docstring; this is the overview.
   malformed metadata as input errors, required/reference uploads, structured video
   inputs, secret/data redaction and exact account-charge flags with finite,
   separately denominated balances.
+- `test_composite_account.py`: all four composite types in GEN/CLOUD/BILLING and forced
+  `paid` by `rebuild_backends`; pending refresh keeps the snapshot, failed one clears the
+  callable catalogs but not the display copy; Venice's account-info failure never takes
+  the catalogs down; `adopt_state` refused on url/key (wiro: media_url) change, carried
+  otherwise with the cache verdict (Venice: URL rule); generate refuses a missing model and
+  an EMPTY catalog with zero upstream requests (NanoGPT media side too); chat before the
+  first snapshot: wiro/LU 503, Venice 400 (a `models_extra` id forwarded), NanoGPT
+  FORWARDED (restart with cached routes); wiro/LU/Venice 400 for a non-chat path/id; a ReadTimeout through
+  `_dispatch_over` is a 504 without failover; a billed media task never fails over
+  (`_run_job`); NanoGPT's generation preflight 503; console Chat/Media sections, per-side
+  badges and ONE table symbol with the counts in its tooltip.
 - `test_venice_adapter.py`: atomic typed catalogs, purpose gates (400, not 502),
   token prices, synchronous/async/binary/private delivery, multipart audio, no
   rebilling after uncertain submit or voice upload, credential-free asset

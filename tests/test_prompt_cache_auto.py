@@ -327,11 +327,11 @@ class Survives(_Harness):
 
     def test_venice_carries_the_verdict(self):
         old = self.adapter(PUBLIC, cls=adapters.VeniceAdapter, type_="venice", api_key="k")
-        old._rejects_cache_control = True
+        old._text._rejects_cache_control = True
         new = self.adapter(PUBLIC, cls=adapters.VeniceAdapter, type_="venice", api_key="k",
                            max_concurrent=2)
         new.adopt_state(old)
-        self.assertTrue(new._rejects_cache_control)
+        self.assertTrue(new._text._rejects_cache_control)
 
     def test_rebuild_keeps_the_learned_state(self):
         """main.build_backend_adapters (every config reload / backend save): an

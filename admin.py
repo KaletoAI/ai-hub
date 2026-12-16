@@ -2235,6 +2235,9 @@ def _facet_facts(b: dict) -> list:
         out.append(cr)
     if b.get("type") == "venice" or b.get("billing") is not None:
         out.append(_billing_summary(_backend_billing(b)))
+    sides = _side_fact(b)
+    if sides:
+        out.append(sides)
     rpd = b.get("runpod") or {}
     if rpd:
         pr = rpd.get("probe") or {}
@@ -2257,6 +2260,36 @@ def _facet_facts(b: dict) -> list:
     if b.get("last_restart_result"):
         out.append(f"restart: {b['last_restart_result']}")
     return [str(x) for x in out if x]
+
+
+def _catalog_sides(b: dict) -> Optional[tuple]:
+    """A composite account's (NanoGPT, Venice, wiro, LU Labs) per-side model counts of the
+    last published snapshot, (chat, media) — None for every other facet. The account is
+    ONE facet (one id, one key, one cap); only the console tells its two sides apart."""
+    s = b.get("catalog_sides") if b.get("type") in adapters.DYNAMIC_CATALOG_TYPES else None
+    if not isinstance(s, dict):
+        return None
+    return int(s.get("chat") or 0), int(s.get("media") or 0)
+
+
+def _side_fact(b: dict) -> str:
+    sides = _catalog_sides(b)
+    return f"chat {sides[0]} models · media {sides[1]} models" if sides else ""
+
+
+def _side_badges(b: dict) -> str:
+    """The status block's per-side line: one badge per side, so "chat works, media
+    catalog empty" (or the reverse) is visible at a glance. An empty side of a healthy
+    account is a warning; an unhealthy one has no snapshot to show at all."""
+    sides = _catalog_sides(b)
+    if sides is None:
+        return ""
+    def one(label, n):
+        kind = "ok" if n else ("warn" if b.get("healthy") else "muted")
+        return _badge(f"{label}: {n} model{'' if n == 1 else 's'}", kind,
+                      f"{label} side — ids the last catalog snapshot published")
+    return (f'<p class="fsides" style="margin:2px 0">{one("Chat", sides[0])}'
+            f'{one("Media", sides[1])}</p>')
 
 
 def _facet_symbol(b: Optional[dict], fac: dict) -> str:
@@ -2764,11 +2797,12 @@ def _facet_status(b: Optional[dict], fac: dict) -> str:
                      title="Run one info job on the endpoint (nodes, models, worker version — "
                            "the real-GPU smoke test of a new image)",
                      confirm=f"Probe {b['name']}? This starts a RunPod worker — a few cents.")
-    facts = " · ".join(_facet_facts(b))
+    side = _side_fact(b)                # shown as the per-side badges, not twice
+    facts = " · ".join(x for x in _facet_facts(b) if not side or x != side)
     # the routing line, unless the state badge already says it ("disabled — not in routing")
     rt = "" if routing in why else f' <span class="muted">· {_esc(routing)}</span>'
     return (f'<div class="fstatus" data-k="{k}"><p>{badge}{rt}'
-            f'</p><p class="hint" style="margin:2px 0 6px">{_esc(facts)}</p>'
+            f'</p>{_side_badges(b)}<p class="hint" style="margin:2px 0 6px">{_esc(facts)}</p>'
             + (f'<div class="tacts">{acts}</div>' if acts else "")
             + "</div>")
 
@@ -2853,6 +2887,16 @@ def _facet_form(fac: dict, row: dict, err: str = "", raw: Optional[dict] = None,
              "blacklist wins. A filter that matches nothing leaves the facet <b>healthy with no "
              "models</b>. <b>extra models</b>: exact ids this facet serves without listing them — "
              "a typo here is silent: the id routes, and the backend rejects it.</p>")
+    # A composite account (NanoGPT, Venice, wiro, LU Labs) is ONE facet — one id, key and
+    # cap — that serves two sides; its form heads them "Chat" and "Media" (every field is
+    # still rendered: a field not rendered is read as CLEARED).
+    sided = t in adapters.DYNAMIC_CATALOG_TYPES
+    if sided:
+        tk = getattr(adapters.ADAPTERS.get(t), "TEXT_KINDS", ("text",))
+        what = "chat" + (", speech and embeddings" if "tts" in tk else " only")
+        out += ('<fieldset class="tblock fside" data-side="chat"><legend>Chat</legend>'
+                f"<p class='hint'>The OpenAI endpoints of this account ({what}): same key, "
+                "same in-flight cap as its media.</p>")
     if "llm" in groups:
         out += ('<div class="grouphdr">LLM</div>'
                 + _field("decision models", _inp("decision_models", g("decision_models"),
@@ -2887,6 +2931,10 @@ def _facet_form(fac: dict, row: dict, err: str = "", raw: Optional[dict] = None,
                   "caller did <b>not</b> send (a client value and an alias default always win). "
                   "Re-derived per backend, so a failover uses the new backend's values.</p>"
                 + "</details>")
+    if sided:
+        out += ('</fieldset><fieldset class="tblock fside" data-side="media"><legend>Media</legend>'
+                "<p class='hint'>Paid generation (<code>/v1/generations</code>) of this account — "
+                "every task bills, a submitted one never fails over.</p>")
     if "comfy" in groups:
         out += ('<div class="grouphdr">ComfyUI</div>'
                 + _field("comfy input dir", _inp("comfy_input_dir", g("comfy_input_dir"),
@@ -2919,6 +2967,8 @@ def _facet_form(fac: dict, row: dict, err: str = "", raw: Optional[dict] = None,
                                                   placeholder=num(cmod.POLL_INTERVAL_DEFAULT) if cmod else "5"))
         if cmod is not None and getattr(cmod, "BACKEND_HINT", ""):
             out += f"<p class='hint'>{cmod.BACKEND_HINT}</p>"
+    if sided:
+        out += "</fieldset>"
     if "arliai" in groups:
         out += _field("max image pixels", _inp("max_image_pixels", g("max_image_pixels"),
                                                typ="number", placeholder="3000000"),

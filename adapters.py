@@ -1824,7 +1824,7 @@ class NanoGPTTextAdapter(OpenAIAdapter):
 
     Discovery is atomic: any failed catalog marks the backend DOWN, never fresh
     with stale speech/embedding routes. A failed refresh clears the catalogs; a pending
-    one leaves the last complete snapshot in place (see NanoGPTAdapter.discover).
+    one leaves the last complete snapshot in place (see CompositeAccount.discover).
     """
 
     type = "nanogpt"
@@ -6166,7 +6166,8 @@ class NanoGPTMediaAdapter(CloudTaskAdapter):
     async def generate(self, req: NormalizedRequest) -> GenOutput:
         cand = {"model": req.real_model, self.mod.KIND: req.cloud or {}}
         endpoint = self.mod.endpoint_of(cand)
-        if self.model_catalogs and req.real_model not in self.model_catalogs.get(endpoint, {}):
+        # An EMPTY catalog refuses too: no snapshot means nothing validates a paid submit.
+        if req.real_model not in self.model_catalogs.get(endpoint, {}):
             raise self.mod.INPUT_ERROR(f"NanoGPT model is unavailable for {endpoint}")
         cand["model_metadata"] = self.model_catalogs.get(endpoint, {}).get(req.real_model)
         opts = await asyncio.to_thread(self.mod.options_of, cand)
@@ -6276,25 +6277,96 @@ class NanoGPTMediaAdapter(CloudTaskAdapter):
 
 
 
-class NanoGPTAdapter(BackendAdapter):
-    """One account, identity and concurrency pool for all six NanoGPT catalogs.
+# ── Composite vendor accounts (NanoGPT, Venice, wiro, LU Labs) ─────────────────
 
-    The protocol components share the configured backend and injected context;
-    neither is registered as an independently schedulable backend.
-    """
+_COMPOSITE_CHAT_PATHS = ("/v1/chat/completions", "/v1/completions", "/v1/messages",
+                         "/v1/responses")
 
-    type = "nanogpt"
+
+def _composite_path_kind(path: str) -> str:
+    """The text-side catalog a request on `path` must name a model of (an account
+    whose text side also serves speech and embeddings: NanoGPT, Venice)."""
+    return ("tts" if path.startswith("/v1/audio/speech") else
+            "embedding" if path.startswith("/v1/embeddings") else "text")
+
+
+async def _composite_chat_dispatch(account, req: NormalizedRequest, vendor: str):
+    """The text-side gate of a composite account, three per-vendor settings:
+    `CHAT_GATE` False (NanoGPT) forwards every text-side call unchecked — after a
+    restart the route index is seeded from the persisted model cache, so a chat call is
+    routable BEFORE the first (slow) snapshot, and it must work. `SNAPSHOT_503` (wiro, LU):
+    no snapshot yet (or after a failed refresh) is the gateway's state, 503 + Retry-After;
+    without it (Venice) the id check below runs against the empty catalog, so a
+    `models_extra` id is still forwarded. `CHAT_ONLY` (wiro, LU): no speech or embeddings
+    there (their speech models are paid media under `speech`), so another path is a 400;
+    otherwise the path picks text / tts / embedding. An id outside that catalog (and outside
+    `models_extra`) is the client's mistake: a deliberate 400, never a 502 + fault row
+    against the vendor (the paid media ids live in the same account)."""
+    if not account.CHAT_GATE:
+        return await account._text.dispatch(req)
+    if account.SNAPSHOT_503 and not account.model_catalogs:
+        raise HTTPException(503, f"{vendor} catalog is not discovered yet — retry shortly",
+                            headers={"Retry-After": "30"})
+    if account.CHAT_ONLY:
+        if not req.path.startswith(_COMPOSITE_CHAT_PATHS):
+            raise HTTPException(400, f"{vendor} serves chat only on this path")
+        kind, what = "text", "chat"
+    else:
+        kind = what = _composite_path_kind(req.path)
+    if (req.real_model not in account.model_catalogs.get(kind, {})
+            and req.real_model not in parse_model_filter(account.backend.get("models_extra"))):
+        raise HTTPException(400, f"{vendor} model '{req.real_model}' is not a {what} model")
+    return await account._text.dispatch(req)
+
+
+class CompositeAccount(BackendAdapter):
+    """ONE vendor account that serves chat (an internal `OpenAIAdapter` subclass, the
+    TEXT side) and paid media (an internal `CloudTaskAdapter` subclass, the MEDIA side)
+    under one backend: one `type:name` bid, one in-flight pool, one key, one discovery
+    snapshot. Neither side is a schedulable backend of its own — splitting an account
+    into two stored facets would double its cap and its grants and could bill twice.
+
+    A vendor is a thin subclass that names its parts (`mod`, `_TEXT_CLS`,
+    `_MEDIA_CLS`) and the few rules in which the vendors differ:
+      TEXT_KINDS     the catalog kinds the text side serves (`text`, or text/tts/embedding)
+      CHAT_GATE      the account checks text-side calls against its snapshot at all
+                     (False: NanoGPT forwards them as they come)
+      SNAPSHOT_503   no snapshot yet → 503 + Retry-After (wiro, LU; Venice: the id check
+                     alone, as before)
+      CHAT_ONLY      the text side answers chat paths only (wiro, LU)
+      ACCOUNT_KEYS   the backend keys that make two instances the SAME account
+                     (adopt_state carries nothing across a change of any of them)
+      VERDICT_NEEDS_ACCOUNT  the learned cache_control verdict rides along only for the
+                     same account (False: the URL rule alone — Venice, as before)
+    and, where its snapshot is not "text half + media half", `_fetch_all`/`_refilter`.
+
+    Discovery: while a refresh is PENDING the last complete snapshot stays published (a
+    NanoGPT refresh takes up to a minute; clearing at its start took chat and media out of
+    routing for ~a third of all time, 2026-10-13). Nothing partial is ever published, and a
+    FAILED refresh clears every callable catalog — so no metadata the vendor did not just
+    confirm validates a paid submit after an error — while `display_media_catalogs` (the
+    console's copy) keeps the last good media snapshot."""
+
     serves_generation = True
     cloud = True
     bills = True
+    mod = None                       # the vendor's pure module (KIND, VENDOR, ENDPOINTS, …)
+    _TEXT_CLS: type = None
+    _MEDIA_CLS: type = None
+    TEXT_KINDS: tuple = ("text",)
+    CHAT_GATE = True
+    SNAPSHOT_503 = True
+    CHAT_ONLY = True
+    ACCOUNT_KEYS: tuple = ("url", "api_key")
+    VERDICT_NEEDS_ACCOUNT = True
 
     def discovery_interval_default(self) -> Optional[float]:
         return CLOUD_CATALOG_INTERVAL_S
 
     def __init__(self, backend: dict, ctx: AdapterContext):
         super().__init__(backend, ctx)
-        self._text = NanoGPTTextAdapter(backend, ctx)
-        self._media = NanoGPTMediaAdapter(backend, ctx)
+        self._text = self._TEXT_CLS(backend, ctx)
+        self._media = self._MEDIA_CLS(backend, ctx)
         self.model_catalogs: dict[str, dict[str, dict]] = {}
         # Display-only snapshot: never consulted by dispatch or paid validation.
         self.display_media_catalogs: dict[str, dict[str, dict]] = {}
@@ -6303,55 +6375,65 @@ class NanoGPTAdapter(BackendAdapter):
         self.model_catalogs = catalogs
         if catalogs:
             self.display_media_catalogs = {kind: catalogs[kind]
-                                          for kind in nanogpt.ENDPOINTS if kind in catalogs}
+                                           for kind in self.mod.ENDPOINTS if kind in catalogs}
         self._text.model_catalogs = {kind: catalogs[kind]
-                                    for kind, _ in self._text._CATALOGS if kind in catalogs}
+                                     for kind in self.TEXT_KINDS if kind in catalogs}
         self._media.model_catalogs = {kind: catalogs[kind]
-                                     for kind in nanogpt.ENDPOINTS if kind in catalogs}
+                                      for kind in self.mod.ENDPOINTS if kind in catalogs}
+
+    async def _fetch_all(self, client: httpx.AsyncClient) -> tuple[Capabilities, dict]:
+        """One complete snapshot → (caps, catalogs), publishing nothing: both halves in
+        one gather, every request settled before an error propagates (no orphan poll)."""
+        results = await asyncio.gather(self._text._fetch_snapshot(client),
+                                       self._media._fetch_snapshot(client),
+                                       return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        (text, text_catalogs), (media, media_catalogs) = results
+        return (Capabilities(models=text.models | media.models, pricing=text.pricing,
+                             context=text.context),
+                {**text_catalogs, **media_catalogs})
 
     async def discover(self, client: httpx.AsyncClient) -> Capabilities:
-        # While the six GETs are pending, the LAST COMPLETE snapshot stays published: a
-        # refresh takes up to a minute on NanoGPT's direct host, and clearing at its start
-        # took chat and media out of routing for ~a third of all time (2026-10-13, 30 s
-        # polls of ~11 s). Nothing partial is ever published — the components fetch
-        # without publishing and one snapshot replaces the other here — and a FAILED
-        # refresh still clears everything, so no metadata the vendor did not just
-        # confirm validates a paid submit after an error.
         try:
-            results = await asyncio.gather(self._text._fetch_snapshot(client),
-                                          self._media._fetch_snapshot(client),
-                                          return_exceptions=True)
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
-            (text, text_catalogs), (media, media_catalogs) = results
-            catalogs = {**text_catalogs, **media_catalogs}
+            caps, catalogs = await self._fetch_all(client)
         except BaseException:
             self._publish_catalogs({})
             raise
         self._publish_catalogs(catalogs)
-        return Capabilities(models=text.models | media.models, pricing=text.pricing,
-                            context=text.context)
+        return caps
+
+    def side_counts(self) -> dict:
+        """How many ids the published snapshot holds per side — the console's "chat
+        works, media catalog empty" view. Distinct ids; 0/0 before a snapshot."""
+        cats = self.model_catalogs
+        return {"chat": len(set().union(*(set(cats.get(k) or ()) for k in self.TEXT_KINDS))),
+                "media": len(set().union(*(set(cats.get(k) or ()) for k in self.mod.ENDPOINTS)))}
+
+    def _refilter(self, kind: str, metadata: dict) -> dict:
+        """A carried catalog under THIS instance's filters (adopt_state)."""
+        kept = filter_models(set(metadata), self.backend)
+        return {mid: metadata[mid] for mid in kept}
+
+    def _adopt_account(self, old: "CompositeAccount") -> None:
+        """Vendor account state beyond the catalogs (Venice: account_info)."""
+        return None
 
     def adopt_state(self, old: BackendAdapter) -> None:
-        if (not isinstance(old, NanoGPTAdapter)
-                or old.backend.get("url") != self.backend.get("url")
-                or old.backend.get("api_key") != self.backend.get("api_key")):
+        same = isinstance(old, type(self))
+        if same and not self.VERDICT_NEEDS_ACCOUNT:
+            self._text.adopt_state(old._text)   # the learned cache_control verdict (URL rule)
+        if not same or any(old.backend.get(k) != self.backend.get(k) for k in self.ACCOUNT_KEYS):
             return
         self._media.adopt_state(old._media)
-        self._text.adopt_state(old._text)       # the learned cache_control verdict
+        if self.VERDICT_NEEDS_ACCOUNT:
+            self._text.adopt_state(old._text)   # the learned cache_control verdict
+        self._adopt_account(old)
         for source, display_only in ((old.model_catalogs, False),
                                      (old.display_media_catalogs, True)):
-            catalogs = copy.deepcopy(source)
-            for kind, metadata in catalogs.items():
-                kept = set(metadata)
-                if kind == "text":
-                    # Legacy text filters need normalized token prices, not flat fees.
-                    rows = [dict(row, pricing=self._text._pricing(row.get("pricing"), kind))
-                            for row in metadata.values()]
-                    kept = extract_models(rows, self.backend)
-                kept = filter_models(kept, self.backend)
-                catalogs[kind] = {mid: metadata[mid] for mid in kept}
+            catalogs = {kind: self._refilter(kind, metadata)
+                        for kind, metadata in copy.deepcopy(source).items()}
             if display_only:
                 self.display_media_catalogs = catalogs
             else:
@@ -6361,14 +6443,43 @@ class NanoGPTAdapter(BackendAdapter):
         self.adopt_state(old)
 
     async def dispatch(self, req: NormalizedRequest):
-        return await self._text.dispatch(req)
+        return await _composite_chat_dispatch(self, req, self.mod.VENDOR)
 
     async def generate(self, req: NormalizedRequest) -> GenOutput:
-        cand = {"model": req.real_model, nanogpt.KIND: req.cloud or {}}
-        endpoint = nanogpt.endpoint_of(cand)
+        # The account's own catalog check, before any paid submit: a model missing from
+        # the snapshot — or NO snapshot (before the first discovery, after a failed one)
+        # — is refused here, whatever the media side would check on its own.
+        cand = {"model": req.real_model, self.mod.KIND: req.cloud or {}}
+        endpoint = self.mod.endpoint_of(cand)
         if req.real_model not in self.model_catalogs.get(endpoint, {}):
-            raise nanogpt.INPUT_ERROR(f"NanoGPT model is unavailable for {endpoint}")
+            raise self.mod.INPUT_ERROR(f"{self.mod.VENDOR} model is unavailable for {endpoint}")
         return await self._media.generate(req)
+
+    async def cancel(self, job_id: str = "") -> None:
+        await self._media.cancel(job_id)
+
+
+class NanoGPTAdapter(CompositeAccount):
+    """One account, identity and concurrency pool for all six NanoGPT catalogs: text,
+    speech and embeddings on the text side, images/video/3D on the media side."""
+
+    type = nanogpt.KIND
+    mod = nanogpt
+    _TEXT_CLS = NanoGPTTextAdapter
+    _MEDIA_CLS = NanoGPTMediaAdapter
+    TEXT_KINDS = tuple(kind for kind, _ in NanoGPTTextAdapter._CATALOGS)
+    CHAT_GATE = False                  # forwarded unchecked, as ever (see _composite_chat_dispatch)
+    CHAT_ONLY = False
+
+    def _refilter(self, kind: str, metadata: dict) -> dict:
+        kept = set(metadata)
+        if kind == "text":
+            # Legacy text filters need normalized token prices, not flat fees.
+            rows = [dict(row, pricing=self._text._pricing(row.get("pricing"), kind))
+                    for row in metadata.values()]
+            kept = extract_models(rows, self.backend)
+        kept = filter_models(kept, self.backend)
+        return {mid: metadata[mid] for mid in kept}
 
 
 # ── Venice composite text / media account ────────────────────────────────────
@@ -6879,27 +6990,21 @@ class VeniceMediaAdapter(CloudTaskAdapter):
         return GenOutput(blobs=blobs, meta=meta)
 
 
-class VeniceAdapter(OpenAIAdapter):
-    """One account and concurrency identity for text, speech, embeddings and media."""
+class VeniceTextAdapter(OpenAIAdapter):
+    """Venice's text side: OpenAI dispatch for chat, speech and embeddings (the account's
+    gate picks the catalog by path), USD token pricing from `model_spec.pricing` and the
+    legacy text filters (`serverless_only`). Discovery belongs to the account."""
 
     type = venice.KIND
-    serves_generation = True
-    cloud = True
     bills = True
-    _CATALOG_TYPES = ("text", "tts", "embedding", "image", "inpaint", "upscale",
-                      "video", "music", "asr")
-    _MEDIA_CATALOGS = {"image": "images", "inpaint": "edit", "upscale": "upscale",
-                       "video": "video", "asr": "transcription"}
+    serves_generation = False
 
     def __init__(self, backend: dict, ctx: AdapterContext):
         super().__init__(backend, ctx)
-        self._media = VeniceMediaAdapter(backend, ctx)
         self.model_catalogs: dict[str, dict[str, dict]] = {}
-        self.display_media_catalogs: dict[str, dict[str, dict]] = {}
-        self.account_info = venice.normalize_account_info(None)
 
-    def discovery_interval_default(self) -> Optional[float]:
-        return CLOUD_CATALOG_INTERVAL_S
+    async def discover(self, client: httpx.AsyncClient) -> Capabilities:
+        raise NotImplementedError("Venice discovery belongs to the composite account")
 
     @staticmethod
     def _pricing(model: dict, kind: str) -> Optional[dict]:
@@ -6939,15 +7044,38 @@ class VeniceAdapter(OpenAIAdapter):
                         and (price["input"] or price["output"])}
         return {mid: metadata[mid] for mid in kept}
 
-    def _publish_catalogs(self, catalogs: dict) -> None:
-        self.model_catalogs = catalogs
-        media = {endpoint: catalogs[endpoint] for endpoint in venice.ENDPOINTS if endpoint in catalogs}
-        self._media.model_catalogs = media
-        if catalogs:
-            self.display_media_catalogs = media
+
+class VeniceAdapter(CompositeAccount):
+    """One account and concurrency identity for text, speech, embeddings and media.
+    Its snapshot is not two halves: nine `/v1/models?type=…` GETs plus the account's
+    rate-limit/billing info run in ONE gather (`_fetch_all`)."""
+
+    type = venice.KIND
+    mod = venice
+    _TEXT_CLS = VeniceTextAdapter
+    _MEDIA_CLS = VeniceMediaAdapter
+    TEXT_KINDS = ("text", "tts", "embedding")
+    SNAPSHOT_503 = False               # empty catalog: 400, but a models_extra id still goes out
+    CHAT_ONLY = False
+    VERDICT_NEEDS_ACCOUNT = False      # the verdict follows the URL alone (OpenAIAdapter rule)
+    _CATALOG_TYPES = ("text", "tts", "embedding", "image", "inpaint", "upscale",
+                      "video", "music", "asr")
+    _MEDIA_CATALOGS = {"image": "images", "inpaint": "edit", "upscale": "upscale",
+                       "video": "video", "asr": "transcription"}
+
+    def __init__(self, backend: dict, ctx: AdapterContext):
+        super().__init__(backend, ctx)
+        self.account_info = venice.normalize_account_info(None)
+
+    def _refilter(self, kind: str, metadata: dict) -> dict:
+        return self._text._filtered(kind, metadata)
+
+    def _adopt_account(self, old: "CompositeAccount") -> None:
+        self.account_info = copy.deepcopy(old.account_info)
 
     def _parse_snapshot(self, responses: list) -> tuple[Capabilities, dict]:
         catalogs, pricing, context = {}, {}, {}
+        filtered, price_of = self._text._filtered, self._text._pricing
         for kind, response in zip(self._CATALOG_TYPES, responses):
             payload = response.json()
             rows = payload.get("data") if isinstance(payload, dict) else payload
@@ -6962,11 +7090,11 @@ class VeniceAdapter(OpenAIAdapter):
                 if row.get("type", kind) != kind:
                     continue
                 metadata[row["id"]] = row
-            metadata = self._filtered(kind, metadata)
+            metadata = filtered(kind, metadata)
             if kind in ("text", "tts", "embedding"):
                 catalogs[kind] = metadata
                 for mid, row in metadata.items():
-                    price = self._pricing(row, kind)
+                    price = price_of(row, kind)
                     if price is not None:
                         pricing[mid] = price
                     spec = row.get("model_spec") or {}
@@ -6976,7 +7104,7 @@ class VeniceAdapter(OpenAIAdapter):
                     if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0:
                         context[mid] = int(size)
                 if kind == "tts":
-                    catalogs["speech"] = metadata
+                    catalogs["speech"] = metadata          # the TTS ids double as speech JOBS
             elif kind == "music":
                 catalogs["music"] = {mid: row for mid, row in metadata.items()
                                      if not (row.get("model_spec") or {}).get("voice_changer")}
@@ -6987,7 +7115,7 @@ class VeniceAdapter(OpenAIAdapter):
         operation = {"background-remove": {
             "id": "background-remove", "type": "operation",
             "model_spec": {"name": "Background removal (fixed operation)"}}}
-        catalogs["background-remove"] = self._filtered("background-remove", operation)
+        catalogs["background-remove"] = filtered("background-remove", operation)
         models = set().union(*(set(metadata) for metadata in catalogs.values()))
         return Capabilities(models=models, pricing=pricing, context=context), catalogs
 
@@ -7016,82 +7144,27 @@ class VeniceAdapter(OpenAIAdapter):
             info.pop("api_tier", None)
         return info
 
-    async def discover(self, client: httpx.AsyncClient) -> Capabilities:
-        try:
-            base = (self.backend.get("url") or venice.URL).rstrip("/")
-            responses = await asyncio.gather(*(
-                client.get(base + "/v1/models", params={"type": kind},
-                    headers=self.ctx.auth_headers(self.backend), timeout=_NANOGPT_DISCOVERY_TIMEOUT)
-                for kind in self._CATALOG_TYPES),
-                self._discover_account_info(client, base), return_exceptions=True)
-            account_info = responses.pop()
-            if isinstance(account_info, BaseException):
-                raise account_info
-            # Publish only a settled account result, including when catalogs fail.
-            # A failure replaces prior inclusion/balances, never stale assurance.
-            self.account_info = account_info
-            for response in responses:
-                if isinstance(response, BaseException):
-                    raise response
-                response.raise_for_status()
-            caps, catalogs = await asyncio.to_thread(self._parse_snapshot, responses)
-        except BaseException:
-            self._publish_catalogs({})
-            raise
-        self._publish_catalogs(catalogs)
-        return caps
-
-    def adopt_state(self, old: BackendAdapter) -> None:
-        super().adopt_state(old)               # the learned cache_control verdict (URL rule)
-        if (not isinstance(old, VeniceAdapter)
-                or old.backend.get("url") != self.backend.get("url")
-                or old.backend.get("api_key") != self.backend.get("api_key")):
-            return
-        self.account_info = copy.deepcopy(old.account_info)
-        for source, display_only in ((old.model_catalogs, False), (old.display_media_catalogs, True)):
-            catalogs = {kind: self._filtered(kind, metadata)
-                        for kind, metadata in copy.deepcopy(source).items()}
-            if display_only:
-                self.display_media_catalogs = catalogs
-            else:
-                self._publish_catalogs(catalogs)
-
-    def adopt_discovery(self, old: BackendAdapter) -> None:
-        self.adopt_state(old)
-
-    async def dispatch(self, req: NormalizedRequest):
-        kind = ("tts" if req.path.startswith("/v1/audio/speech") else
-                "embedding" if req.path.startswith("/v1/embeddings") else "text")
-        if (req.real_model not in self.model_catalogs.get(kind, {})
-                and req.real_model not in parse_model_filter(self.backend.get("models_extra"))):
-            # The client's mistake (a TTS id on chat, a text id on embeddings, …), not a
-            # backend failure: a deliberate 400, never a 502 + fault row against Venice.
-            raise HTTPException(400, f"Venice model '{req.real_model}' is not a {kind} model")
-        return await super().dispatch(req)
-
-    async def generate(self, req: NormalizedRequest) -> GenOutput:
-        return await self._media.generate(req)
+    async def _fetch_all(self, client: httpx.AsyncClient) -> tuple[Capabilities, dict]:
+        base = (self.backend.get("url") or venice.URL).rstrip("/")
+        responses = await asyncio.gather(*(
+            client.get(base + "/v1/models", params={"type": kind},
+                headers=self.ctx.auth_headers(self.backend), timeout=_NANOGPT_DISCOVERY_TIMEOUT)
+            for kind in self._CATALOG_TYPES),
+            self._discover_account_info(client, base), return_exceptions=True)
+        account_info = responses.pop()
+        if isinstance(account_info, BaseException):
+            raise account_info
+        # Publish only a settled account result, including when catalogs fail.
+        # A failure replaces prior inclusion/balances, never stale assurance.
+        self.account_info = account_info
+        for response in responses:
+            if isinstance(response, BaseException):
+                raise response
+            response.raise_for_status()
+        return await asyncio.to_thread(self._parse_snapshot, responses)
 
 
 # ── wiro.ai composite text / media account ────────────────────────────────────
-
-
-async def _composite_chat_dispatch(account, req: NormalizedRequest, vendor: str):
-    """wiro / LU Labs serve CHAT only on their text side (no speech or embeddings
-    there; their speech models are paid media under `speech`). A non-chat id is the
-    client's mistake: a 400, never a 502 + fault row. Before the first snapshot (or
-    after a failed refresh) it is the gateway's state: 503 + Retry-After."""
-    if not account.model_catalogs:
-        raise HTTPException(503, f"{vendor} catalog is not discovered yet — retry shortly",
-                            headers={"Retry-After": "30"})
-    if not req.path.startswith(("/v1/chat/completions", "/v1/completions", "/v1/messages",
-                                "/v1/responses")):
-        raise HTTPException(400, f"{vendor} serves chat only on this path")
-    if (req.real_model not in account.model_catalogs.get("text", {})
-            and req.real_model not in parse_model_filter(account.backend.get("models_extra"))):
-        raise HTTPException(400, f"{vendor} model '{req.real_model}' is not a chat model")
-    return await account._text.dispatch(req)
-
 
 
 class WiroTextAdapter(OpenAIAdapter):
@@ -7369,88 +7442,16 @@ class WiroMediaAdapter(CloudTaskAdapter):
             self._live_task_ids.pop(req.job_id, None)
 
 
-class WiroAdapter(BackendAdapter):
+class WiroAdapter(CompositeAccount):
     """One wiro account: the llm.wiro.ai chat catalog and the api.wiro.ai task
-    catalogs share one identity, in-flight pool and discovery snapshot (G2)."""
+    catalogs share one identity, in-flight pool and discovery snapshot (G2). The task
+    API's own host (`media_url`) is part of the account identity."""
 
     type = wiro.KIND
-    serves_generation = True
-    cloud = True
-    bills = True
-
-    def discovery_interval_default(self) -> Optional[float]:
-        return CLOUD_CATALOG_INTERVAL_S
-
-    def __init__(self, backend: dict, ctx: AdapterContext):
-        super().__init__(backend, ctx)
-        self._text = WiroTextAdapter(backend, ctx)
-        self._media = WiroMediaAdapter(backend, ctx)
-        self.model_catalogs: dict[str, dict[str, dict]] = {}
-        self.display_media_catalogs: dict[str, dict[str, dict]] = {}
-
-    def _publish_catalogs(self, catalogs: dict) -> None:
-        self.model_catalogs = catalogs
-        if catalogs:
-            self.display_media_catalogs = {kind: catalogs[kind]
-                                           for kind in wiro.ENDPOINTS if kind in catalogs}
-        self._text.model_catalogs = {"text": catalogs["text"]} if "text" in catalogs else {}
-        self._media.model_catalogs = {kind: catalogs[kind]
-                                      for kind in wiro.ENDPOINTS if kind in catalogs}
-
-    async def discover(self, client: httpx.AsyncClient) -> Capabilities:
-        # NanoGPT rule: while a refresh is pending the last COMPLETE snapshot stays
-        # published; a FAILED refresh clears callable catalogs, so nothing the vendor
-        # did not just confirm validates a paid submit after an error.
-        try:
-            results = await asyncio.gather(self._text._fetch_snapshot(client),
-                                          self._media._fetch_snapshot(client),
-                                          return_exceptions=True)
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
-            (text, text_catalogs), (media, media_catalogs) = results
-            catalogs = {**text_catalogs, **media_catalogs}
-        except BaseException:
-            self._publish_catalogs({})
-            raise
-        self._publish_catalogs(catalogs)
-        return Capabilities(models=text.models | media.models, pricing=text.pricing,
-                            context=text.context)
-
-    def adopt_state(self, old: BackendAdapter) -> None:
-        if (not isinstance(old, WiroAdapter)
-                or old.backend.get("url") != self.backend.get("url")
-                or old.backend.get("api_key") != self.backend.get("api_key")
-                or old.backend.get("media_url") != self.backend.get("media_url")):
-            return
-        self._media.adopt_state(old._media)
-        self._text.adopt_state(old._text)       # the learned cache_control verdict
-        for source, display_only in ((old.model_catalogs, False),
-                                     (old.display_media_catalogs, True)):
-            catalogs = copy.deepcopy(source)
-            for kind, metadata in catalogs.items():
-                kept = filter_models(set(metadata), self.backend)
-                catalogs[kind] = {mid: metadata[mid] for mid in kept}
-            if display_only:
-                self.display_media_catalogs = catalogs
-            else:
-                self._publish_catalogs(catalogs)
-
-    def adopt_discovery(self, old: BackendAdapter) -> None:
-        self.adopt_state(old)
-
-    async def dispatch(self, req: NormalizedRequest):
-        return await _composite_chat_dispatch(self, req, "wiro")
-
-    async def generate(self, req: NormalizedRequest) -> GenOutput:
-        cand = {"model": req.real_model, wiro.KIND: req.cloud or {}}
-        endpoint = wiro.endpoint_of(cand)
-        if req.real_model not in self.model_catalogs.get(endpoint, {}):
-            raise wiro.INPUT_ERROR(f"wiro model is unavailable for {endpoint}")
-        return await self._media.generate(req)
-
-    async def cancel(self, job_id: str = "") -> None:
-        await self._media.cancel(job_id)
+    mod = wiro
+    _TEXT_CLS = WiroTextAdapter
+    _MEDIA_CLS = WiroMediaAdapter
+    ACCOUNT_KEYS = ("url", "api_key", "media_url")
 
 
 # ── LU Labs composite text / media account ───────────────────────────────────
@@ -7752,84 +7753,14 @@ class LuLabsMediaAdapter(CloudTaskAdapter):
         return ""
 
 
-class LuLabsAdapter(BackendAdapter):
+class LuLabsAdapter(CompositeAccount):
     """One LU account: chat and the create catalog share one identity, one in-flight
-    pool and one discovery snapshot (NanoGPT/Venice composite rules)."""
+    pool and one discovery snapshot."""
 
     type = lulabs.KIND
-    serves_generation = True
-    cloud = True
-    bills = True
-
-    def discovery_interval_default(self) -> Optional[float]:
-        return CLOUD_CATALOG_INTERVAL_S
-
-    def __init__(self, backend: dict, ctx: AdapterContext):
-        super().__init__(backend, ctx)
-        self._text = LuLabsTextAdapter(backend, ctx)
-        self._media = LuLabsMediaAdapter(backend, ctx)
-        self.model_catalogs: dict[str, dict[str, dict]] = {}
-        self.display_media_catalogs: dict[str, dict[str, dict]] = {}
-
-    def _publish_catalogs(self, catalogs: dict) -> None:
-        self.model_catalogs = catalogs
-        if catalogs:
-            self.display_media_catalogs = {kind: catalogs[kind]
-                                           for kind in lulabs.ENDPOINTS if kind in catalogs}
-        self._text.model_catalogs = {"text": catalogs["text"]} if "text" in catalogs else {}
-        self._media.model_catalogs = {kind: catalogs[kind]
-                                      for kind in lulabs.ENDPOINTS if kind in catalogs}
-
-    async def discover(self, client: httpx.AsyncClient) -> Capabilities:
-        try:
-            results = await asyncio.gather(self._text._fetch_snapshot(client),
-                                          self._media._fetch_snapshot(client),
-                                          return_exceptions=True)
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
-            (text, text_catalogs), (media, media_catalogs) = results
-            catalogs = {**text_catalogs, **media_catalogs}
-        except BaseException:
-            self._publish_catalogs({})
-            raise
-        self._publish_catalogs(catalogs)
-        return Capabilities(models=text.models | media.models, pricing=text.pricing,
-                            context=text.context)
-
-    def adopt_state(self, old: BackendAdapter) -> None:
-        if (not isinstance(old, LuLabsAdapter)
-                or old.backend.get("url") != self.backend.get("url")
-                or old.backend.get("api_key") != self.backend.get("api_key")):
-            return
-        self._media.adopt_state(old._media)
-        self._text.adopt_state(old._text)       # the learned cache_control verdict
-        for source, display_only in ((old.model_catalogs, False),
-                                     (old.display_media_catalogs, True)):
-            catalogs = copy.deepcopy(source)
-            for kind, metadata in catalogs.items():
-                kept = filter_models(set(metadata), self.backend)
-                catalogs[kind] = {mid: metadata[mid] for mid in kept}
-            if display_only:
-                self.display_media_catalogs = catalogs
-            else:
-                self._publish_catalogs(catalogs)
-
-    def adopt_discovery(self, old: BackendAdapter) -> None:
-        self.adopt_state(old)
-
-    async def dispatch(self, req: NormalizedRequest):
-        return await _composite_chat_dispatch(self, req, "LU Labs")
-
-    async def generate(self, req: NormalizedRequest) -> GenOutput:
-        cand = {"model": req.real_model, lulabs.KIND: req.cloud or {}}
-        endpoint = lulabs.endpoint_of(cand)
-        if req.real_model not in self.model_catalogs.get(endpoint, {}):
-            raise lulabs.INPUT_ERROR(f"LU Labs model is unavailable for {endpoint}")
-        return await self._media.generate(req)
-
-    async def cancel(self, job_id: str = "") -> None:
-        await self._media.cancel(job_id)
+    mod = lulabs
+    _TEXT_CLS = LuLabsTextAdapter
+    _MEDIA_CLS = LuLabsMediaAdapter
 
 
 # ── Meshy.ai (cloud image → 3D) ───────────────────────────────────────────────
