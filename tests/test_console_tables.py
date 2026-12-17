@@ -155,7 +155,8 @@ class AliasTables(_AliasFixture):
         self.assertIn('<tr class="brow sel" data-k="malias-img1">', sel)
         chat = _table(self.text("/ui/aliases?cedit=mine"), "aliases-chat")
         self.assertIn('<tr class="brow sel" data-k="calias-mine">', chat)
-        self.assertIn('class="badge ok"', chat)                      # source badge kept
+        self.assertNotIn('source', chat)                 # no source column, no "ui" badge
+        self.assertNotIn('class="badge ok"', chat)
 
     def test_copy_and_delete_sit_in_the_editors(self):
         def head(html):

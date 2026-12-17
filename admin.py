@@ -7720,7 +7720,9 @@ def _list_search(fk: str, placeholder: str) -> str:
 
 
 def _mapping_list_chat(cedit: str) -> str:
-    """Chat aliases (config + UI-managed, merged) as a table: alias | source | targets.
+    """Chat aliases (config + UI-managed, merged) as a table: alias | targets. No source
+    column — aliases live in the console; only one that exists in config.yaml ALONE says
+    so, by a small badge at its name (it has no Delete until an edit overrides it).
     No buttons — a click on the row opens the editor (?cedit=), which carries Delete;
     sortable by its head, searched by the input above it."""
     cfg, ui = _config_chat_aliases(), store.list_chat_aliases()
@@ -7728,25 +7730,20 @@ def _mapping_list_chat(cedit: str) -> str:
     for name in sorted(set(cfg) | set(ui)):
         in_ui = name in ui
         val = ui.get(name) if in_ui else cfg.get(name)
-        src = (_badge("ui", "ok", "Defined/edited in this UI (stored in the gateway; overrides config.yaml)")
-               if in_ui else
+        src = ("" if in_ui else
                _badge("config", "muted", "From config.yaml (read-only base; Edit creates a UI override)"))
         summ = _chat_summary(val)
         trs += (f'<tr class="brow{" sel" if name == cedit else ""}" data-k="calias-{_esc(name)}">'
                 f'<td class="nm" title="{_esc(name)}"><a class="rowlink" '
-                f'href="/ui/aliases?cedit={_q(name)}">{_esc(name)}</a></td>'
-                f'<td class="nw">{src}</td>'
+                f'href="/ui/aliases?cedit={_q(name)}">{_esc(name)}</a>{src}</td>'
                 f'<td class="ell muted opt" title="{_esc(summ)}">{_esc(summ)}</td></tr>')
     table = (_list_search("aliases-chat", "filter chat aliases…")
              + '<table class="btable ltable sortable filterable" data-sk="aliases-chat">'
-               f'<tr><th>alias</th><th>source</th><th class="opt">targets</th></tr>{trs}</table>'
+               f'<tr><th>alias</th><th class="opt">targets</th></tr>{trs}</table>'
              if trs else "<p class='muted'>No chat aliases — + Chat alias.</p>")
     bar = ('<div class="bar"><h2>Chat aliases</h2>'
            f'<div style="display:flex;gap:8px">{_btn("+ Chat alias", "/ui/aliases?cnew=1")}</div></div>')
-    legend = ("<p class='hint' style='margin:2px 0 6px'>"
-              + _badge("config") + " from config.yaml · "
-              + _badge("ui", "ok") + " created/edited here (overrides config)</p>")
-    return bar + legend + table
+    return bar + table
 
 
 def _mapping_list_media(iedit: str) -> str:

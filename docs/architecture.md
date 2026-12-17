@@ -1721,8 +1721,8 @@ inline handlers never navigate), the chat editor carries that alias's live route
 redirect with their query intact (`mapping_legacy`: `/ui/mapping?…` → `/ui/aliases?…`;
 `/ui/routing?sub=chat|gen` → `?sub=chat|media`); the ACTION routes stay under
 `/ui/mapping/<action>` and redirect back to `/ui/aliases`. `test_aliases_tab.py`.
-Both lists are TABLES like the Backends one (`_mapping_list_chat`: alias | source badge |
-targets; `_mapping_list_media`: alias | task | backends | mapping/endpoint), sortable by
+Both lists are TABLES like the Backends one (`_mapping_list_chat`: alias | targets — no
+source column, only a config-only alias carries a `config` badge at its name; `_mapping_list_media`: alias | task | backends | mapping/endpoint), sortable by
 their head, searched by the `#sf` input above them (`data-fk` `aliases-chat` /
 `aliases-media`), NO button or form in them — a row is selected by its `a.rowlink`
 (`?cedit=` / `?edit=`, the same URLs the old ✎ buttons had). Copy and Delete (the old ❐/✕)
