@@ -382,9 +382,16 @@ class FieldRows(unittest.TestCase):
         self.assertRegex(admin._CSS, r"\.field>\.control>input:not\(\[type=checkbox\]\)[^{]*\{flex:1 1 220px")
 
     def test_a_hint_is_indented_inside_its_row_not_pushed_past_it(self):
-        rule = re.search(r"\.field>\.fhint\{([^}]*)\}", admin._CSS.split("@media")[0]).group(1)
+        # 2026-12-17: the row is a 2-column grid and the hint sits in the CONTROL's
+        # column under it. The flex version (hint basis 100 % capped by a max-width)
+        # put the hint BESIDE the control in a pane wider than ~770 px, the control
+        # (basis 0) squeezed to a sliver — on the Power tab at an 870 px pane.
+        css = admin._CSS.split("@media")[0]
+        rule = re.search(r"\.field>\.fhint\{([^}]*)\}", css).group(1)
         self.assertNotIn("margin", rule)                  # 100 % basis + margin = overflow
-        self.assertIn("padding-left:154px", rule)
+        self.assertIn("grid-column:2", rule)
+        self.assertNotIn("max-width", rule)
+        self.assertRegex(css, r"\.field\{display:grid;grid-template-columns:[^;}]*minmax\(0,1fr\)")
 
     def test_a_narrow_column_stacks_label_over_control(self):
         self.assertIn("container-type:inline-size", admin._CSS)

@@ -347,18 +347,19 @@ main{flex:1;min-height:0;overflow-y:auto;padding:18px 26px}
 h2{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:28px 0 12px;padding-bottom:7px;border-bottom:1px solid var(--line)}
 h2:first-child{margin-top:4px}
 p.hint{color:var(--dim);margin:0 0 14px;max-width:62ch;line-height:1.5}
-.field{display:flex;align-items:center;gap:14px;margin:10px 0}
-.field>label{flex:0 0 140px;text-align:left;color:var(--dim);font-size:13px}
-.field>.control{flex:1;min-width:0;max-width:480px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+/* A form row is a 2-column GRID: label | control, and the hint (_field(hint=…)) under
+   the control in the control's column — never beside it. It was a flex row whose hint
+   (basis 100 % but capped by a max-width) still fitted on the control's line in a pane
+   wider than ~770 px, and the control (basis 0) shrank to a sliver beside it. */
+.field{display:grid;grid-template-columns:var(--flab,140px) minmax(0,1fr);column-gap:14px;row-gap:3px;align-items:center;margin:10px 0}
+.field>label{grid-column:1;text-align:left;color:var(--dim);font-size:13px;line-height:1.4}
+.field:has(textarea)>label{align-self:start;padding-top:8px}
+.field>.control{grid-column:2;min-width:0;max-width:480px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 /* An input next to buttons (API key: Generate, Copy) keeps a usable width — the buttons
    wrap under it instead of squeezing it to a sliver (it measured 82 px at 1000 px). */
 .field>.control>input:not([type=checkbox]):not([type=radio]),.field>.control>select{flex:1 1 220px;min-width:0}
 .field>.control.wide{max-width:none}
-/* _field(hint=…): the hint gets its OWN row under the control, never a flex item
-   beside the input (it used to squeeze the input to a sliver). Indented by PADDING: a
-   100 % basis plus a margin was 154 px wider than the row and got cut off. */
-.field.hashint{flex-wrap:wrap;row-gap:2px}
-.field>.fhint{flex:1 0 100%;padding-left:154px;color:var(--muted);font-size:12px;line-height:1.5;max-width:calc(62ch + 154px)}
+.field>.fhint{grid-column:2;min-width:0;color:var(--muted);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .control.short input,.control.short select{max-width:150px}
 input,select,textarea{width:100%;background:var(--input);color:var(--text-hi);border:1px solid var(--line-2);border-radius:7px;padding:0 10px;height:36px;font:inherit;outline:none}
 input:focus,select:focus,textarea:focus{border-color:var(--accent)}
@@ -506,6 +507,41 @@ pre.guide-pre{white-space:pre-wrap;word-break:break-word;background:var(--input)
 fieldset.tblock{border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:14px 0 12px}
 fieldset.tblock>legend{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--dim-2);font-weight:600;padding:0 4px}
 .tcard{background:var(--row);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:8px 0 12px}
+/* The open backend's tabs (_backend_detail). Every pane starts with ONE header line
+   (_pane_head): title left, the tab's Save in the top-right corner, sticky inside the
+   scrolling detail column (the backend's name bar above it scrolls away). A second form
+   in a pane (managed host settings, a RunPod volume) heads its section with .sechead —
+   its button right-aligned, not sticky. A facet's / the power control's live state is
+   ONE strip under the header (.fstrip): state + facts left, small actions right. */
+.formbar.dhead{position:static}
+.bpane{--flab:150px}
+.bpane .field>.control{max-width:none}
+.bpane .field>.control>input[type=number]{max-width:280px}
+.bpane .ckbox{white-space:normal}
+.bpane p.hint{max-width:none}
+.phead{display:flex;align-items:center;gap:10px;position:sticky;top:0;z-index:9;background:var(--bg);margin:0 0 12px;padding:6px 0 8px;border-bottom:1px solid var(--line)}
+.phead h3{flex:1;min-width:0;margin:0;font-size:15px;color:var(--text-hi);overflow-wrap:anywhere}
+.phead .btn{flex:none}
+.sechead{display:flex;align-items:center;gap:10px;margin:22px 0 10px;padding:0 0 6px;border-bottom:1px solid var(--line)}
+.sechead h3{flex:1;min-width:0;margin:0;font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--dim-2);font-weight:600}
+.sechead .btn{flex:none}
+.fstrip{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:8px 16px;background:var(--row);border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:0 0 14px}
+.fstrip .fs-main{flex:1 1 240px;min-width:0;display:flex;flex-direction:column;gap:5px}
+.fstrip .fs-state{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font-size:13px}
+.fstrip .badge{margin-left:0}
+.fstrip .fsides{display:flex;flex-wrap:wrap;gap:6px}
+.fstrip .fs-facts{color:var(--dim);font-size:12px;overflow-wrap:anywhere}
+.fstrip .fs-acts{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end;flex:0 1 auto;margin-left:auto}
+.fstrip .fs-acts .btn{margin:0}
+.pane-note{color:var(--muted);font-size:12px;line-height:1.5;margin:18px 0 0}
+.codebox{display:flex;gap:8px;align-items:flex-start;margin:4px 0 10px}
+.codebox pre.tlog{flex:1;min-width:0;margin:0}
+.codebox .btn{flex:none;margin-top:3px}
+.pinrow{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;margin:10px 0}
+.pinrow p{margin:0}
+.pinrow .tacts{display:flex;flex-wrap:wrap;gap:6px;margin-left:auto}
+table.ftbl td:nth-child(2),table.ftbl td:nth-child(3){white-space:nowrap}
+table.ftbl td:last-child{width:1%;white-space:nowrap;text-align:right}
 .tcard .tfacts{color:var(--dim);font-size:13px;margin:4px 0}
 .tcard .tacts{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 4px}
 .tcard .tsync{margin:8px 0;font-size:13px}
@@ -532,10 +568,10 @@ main{overflow:visible;padding:12px 16px}
 .cols{display:block;height:auto}
 .cols>.col{height:auto;overflow:visible;padding:0}
 .cols>.col+.col{border-left:0;margin-left:0;padding-left:0;border-top:1px solid var(--line-4);margin-top:16px;padding-top:12px}
-.field{flex-wrap:wrap;gap:4px 14px}
-.field>label{flex:1 1 100%}
+.field{grid-template-columns:minmax(0,1fr);row-gap:4px}
+.field>label,.field>.control,.field>.fhint{grid-column:1}
+.field:has(textarea)>label{padding-top:0}
 .field>.control{max-width:none;flex-wrap:wrap}
-.field>.fhint{padding-left:0}
 .control.short input,.control.short select{max-width:none}
 table{display:block;overflow-x:auto;max-width:100%}
 th,td{overflow-wrap:break-word}
@@ -547,10 +583,10 @@ img.result,video.result,audio.result{max-width:100%}
    puts the label ABOVE the control too, so the control gets the whole column instead of
    what is left beside a 140 px label. */
 @container (max-width:560px){
-.field{flex-wrap:wrap;gap:4px 14px}
-.field>label{flex:1 1 100%}
+.field{grid-template-columns:minmax(0,1fr);row-gap:4px}
+.field>label,.field>.control,.field>.fhint{grid-column:1}
+.field:has(textarea)>label{padding-top:0}
 .field>.control{max-width:none}
-.field>.fhint{padding-left:0}
 }
 """
 
@@ -1274,7 +1310,7 @@ _POWER_BADGE = {
 
 
 def _power_line(b: dict) -> str:
-    """The power control's line under a backend row ("" without power control): state
+    """The power control's status strip on the Power tab ("" without power control): state
     chip, the big "Safe to switch off now" / "Do NOT switch off", the drain's count, the
     last message and status summary, and the buttons the state allows — every one a
     POST (`/ui/backends/power?do=…`). Keyed (`data-k`) for the live morph."""
@@ -1285,11 +1321,12 @@ def _power_line(b: dict) -> str:
     st = str(pw.get("state") or power.ON)
     running = str(pw.get("running") or "")
     label, kind = _POWER_BADGE.get(st, (st, "muted"))
-    parts = [f'<span class="badge {kind}" style="margin-left:0">{_esc(label)}</span>']
+    state = [f'<span class="badge {kind}" style="margin-left:0">{_esc(label)}</span>']
+    parts = []                                  # the facts after the state
     if st == power.OFF and pw.get("safe"):     # only the script's safe_to_power_off earns it
-        parts.append('<span class="pwrsafe" role="status">✓ Safe to switch off now</span>')
+        state.append('<span class="pwrsafe" role="status">✓ Safe to switch off now</span>')
     elif st == power.HUNG:
-        parts.append('<span class="pwrhung" role="alert">⚠ Do NOT switch off — the host '
+        state.append('<span class="pwrhung" role="alert">⚠ Do NOT switch off — the host '
                      'needs a reboot</span>')
     if st == power.DRAINING:
         n = int(pw.get("waiting") or 0)
@@ -1311,10 +1348,10 @@ def _power_line(b: dict) -> str:
                      title="Abort the switch-off — the backend goes back into rotation")
     elif not running and st not in power.RUNNING:
         if ready:
-            parts.append(f'<span class="warn">{_esc(ready)}</span>')
+            state.append(f'<span class="warn">{_esc(ready)}</span>')
         else:
             if st in power.OFF_FROM:
-                btns += _btn("Switch off", href("off"), "secondary", sm=True,
+                btns += _btn("Switch off", href("off"), "danger", sm=True,
                              title="Drain, then run the host's off script — it says when "
                                    "the power may be cut",
                              confirm=f"Switch {b['name']} off? New jobs that could only run "
@@ -1322,14 +1359,21 @@ def _power_line(b: dict) -> str:
                                      "queued work finishes first. Cut the power only when "
                                      "the console says so.")
             if st in power.ON_FROM and b.get("enabled") is False:   # main refuses it too
-                btns += _btn("Switched on again", href("on"), sm=True,
+                btns += _btn("Switched on again", href("on"), "secondary", sm=True,
                              title="The device is powered on: run the host's on script and "
                                    "bring the backend back",
                              confirm=f"Is {b['name']}'s device powered on and connected? The "
                                      "host script attaches it and starts its service.")
             btns += _btn("Check status", href("status"), "secondary", sm=True,
                          title="Run the host script's read-only status (never automatic)")
-    return (f'<div class="pwr" data-k="pwr-{_esc(bid)}">{"".join(parts)}{btns}</div>')
+    # the Power tab's status strip: state, the safe/hung box and the facts left, the
+    # actions right-aligned (.fstrip, as a facet tab's)
+    return (f'<div class="pwr fstrip" data-k="pwr-{_esc(bid)}"><div class="fs-main">'
+            f'<div class="fs-state">{"".join(state)}</div>'
+            + (f'<div class="fs-facts">{" · ".join(parts)}</div>' if parts else "")
+            + "</div>"
+            + (f'<div class="fs-acts">{btns}</div>' if btns else "")
+            + "</div>")
 
 
 _MODELVIEWER_SRC ="/ui/static/model-viewer.min.js"   # bundled locally (no CDN); served by static_asset
@@ -2378,14 +2422,17 @@ def _power_fields_html(src: dict) -> str:
             + _field("power script", _inp("power_script", g("power_script"),
                                           placeholder="/usr/local/sbin/egpu-power"),
                      hint="The script's path on that host — only used to show the "
-                          "<code>authorized_keys</code> line below; the gateway never sends it.")
-            + "<p class='hint'>The gateway sends only <code>status --json</code>, "
-              "<code>off --stop-ct --json</code> and <code>on --start-ct --json</code> — the "
-              "host's <code>authorized_keys</code> forces its script on the key, so the key can "
-              "run nothing else. <b>Switch off</b> drains the facet (new jobs that could only "
-              "run here are refused, running and already queued ones finish), disables it and "
-              "runs <code>off</code>; the line above says when the power may be cut. Contract: "
-              "README → Backend power control.</p>")
+                          "<code>authorized_keys</code> line below; the gateway never sends it."))
+
+
+# The Power tab's explanation — its last line, small print under the key block.
+_POWER_NOTE = ("<p class='pane-note' data-k=\"pnote\">The gateway sends only <code>status --json</code>, "
+               "<code>off --stop-ct --json</code> and <code>on --start-ct --json</code> — the "
+               "host's <code>authorized_keys</code> forces its script on the key, so the key can "
+               "run nothing else. <b>Switch off</b> drains the facet (new jobs that could only "
+               "run here are refused, running and already queued ones finish), disables it and "
+               "runs <code>off</code>; the status strip at the top says when the power may be "
+               "cut. Contract: README → Backend power control.</p>")
 
 
 def _power_keys_block(src: dict, oid: str) -> str:
@@ -2412,38 +2459,40 @@ def _power_keys_block(src: dict, oid: str) -> str:
         if line:
             rows.append("<p class='hint'>Append this ONE line to the <code>authorized_keys</code> "
                         f"of <code>{_esc(st.get('target'))}</code> on the host:</p>"
-                        f'<pre class="tlog">{_esc(line)}</pre>'
+                        f'<div class="codebox"><pre class="tlog">{_esc(line)}</pre>'
                         "<button type='button' class='btn secondary sm' "
-                        f'data-copy="{_esc(line)}">Copy line</button>')
+                        f'data-copy="{_esc(line)}">Copy line</button></div>')
         else:
             rows.append("<p class='hint'>Set <b>power script</b> to see the "
                         "<code>authorized_keys</code> line.</p>")
     elif st.get("generating"):
         rows.append("<p class='hint'>Generating the key… reload in a moment.</p>")
     else:
-        rows.append("<p class='hint'>No key yet.</p>"
+        rows.append("<div class=\"pinrow\"><p class='hint'>No key yet.</p><div class=\"tacts\">"
                     + _btn("Generate key", f"/ui/backends/power-key?id={bq}", "secondary",
-                           sm=True, title="Create this facet's ed25519 key (once)"))
+                           sm=True, title="Create this facet's ed25519 key (once)")
+                    + "</div></div>")
+    # the pin state and its action on ONE line (.pinrow); a fetched key + Confirm below
     if st.get("pinned_fp"):
-        rows.append(f"<p class='hint'>Host key <code>{_esc(st['pinned_fp'])}</code> pinned.</p>")
+        pin = f"<p class='hint'>Host key <code>{_esc(st['pinned_fp'])}</code> pinned.</p>"
     elif st.get("pin_stale"):
-        rows.append(f"<p class='bad'>The host key is pinned for <code>{_esc(st['pin_stale'])}"
-                    "</code>, not this host — fetch and confirm it again.</p>")
+        pin = (f"<p class='bad'>The host key is pinned for <code>{_esc(st['pin_stale'])}"
+               "</code>, not this host — fetch and confirm it again.</p>")
     else:
-        rows.append("<p class='hint'>No host key pinned yet — actions are refused until it "
-                    "is.</p>")
+        pin = "<p class='hint'>No host key pinned yet — actions are refused until it is.</p>"
     acts = _btn("Fetch host key", f"/ui/backends/power-scan?id={bq}", "secondary", sm=True,
                 title="ssh-keyscan the host and show its fingerprint (nothing trusted yet)")
+    rows.append(f'<div class="pinrow">{pin}<div class="tacts">{acts}</div></div>')
     fp = str(st.get("scanned_fp") or "")
     if fp:
-        rows.append(f"<p class='hint'>Fetched host key: <code>{_esc(fp)}</code> — compare it "
-                    "with <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code> on the "
-                    "host before confirming.</p>")
-        acts += _btn("Confirm fingerprint", f"/ui/backends/power-pin?id={bq}&fp={_q(fp)}",
-                     sm=True, title="Trust this host key for the power control",
-                     confirm=f"Pin host key {fp}? Only if the host shows exactly this "
-                             "fingerprint.")
-    rows.append(f'<div class="tacts">{acts}</div>')
+        conf = _btn("Confirm fingerprint", f"/ui/backends/power-pin?id={bq}&fp={_q(fp)}",
+                    "secondary", sm=True, title="Trust this host key for the power control",
+                    confirm=f"Pin host key {fp}? Only if the host shows exactly this "
+                            "fingerprint.")
+        rows.append(f"<div class=\"pinrow\"><p class='hint'>Fetched host key: <code>{_esc(fp)}"
+                    "</code> — compare it with <code>ssh-keygen -lf "
+                    "/etc/ssh/ssh_host_ed25519_key.pub</code> on the host before confirming.</p>"
+                    f'<div class="tacts">{conf}</div></div>')
     return f'<div data-k="{k}"><div class="grouphdr">Key and host key</div>' + "".join(rows) + "</div>"
 
 
@@ -2625,9 +2674,10 @@ def _general_form(row: dict, vals: Optional[dict] = None, err: str = "") -> str:
     shared = _host_is_shared(facets)
     g = lambda k: str(v[k]) if k in v else ("" if row.get(k) is None else str(row.get(k)))
     par = v["parallel_facets"] if "parallel_facets" in v else row.get("parallel_facets") is not False
-    out = (f'<form action="/ui/backends/host-save2" method="post" data-guard>'
-           f'<input type="hidden" name="row" value="{_esc(name)}">'
-           f'<div class="formbar"><h3>General</h3>{_btn("Save", submit=True)}</div>'
+    # no heading or Save of its own: the pane's header line (_pane_head) carries both,
+    # its Save a form="…" button outside the form
+    out = (f'<form id="{_general_form_id(name)}" action="/ui/backends/host-save2" method="post" '
+           f'data-guard><input type="hidden" name="row" value="{_esc(name)}">'
            + _form_err(err)
            + _field("name", _inp("name", g("name")),
                     hint=(f"A managed host's backend is named after it ({_esc(row.get('managed'))})."
@@ -2724,7 +2774,7 @@ def _facets_table(row: dict, bmap: dict) -> str:
                 f'<td>{_btn("remove", f"/ui/backends/delete?id={_q(bid)}", "danger", sm=True, confirm=ask)}'
                 "</td></tr>")
     return (f'<div data-k="gfacets-{_esc(name)}"><div class="grouphdr">Facets</div>'
-            f'<table><tr><th></th><th>type</th><th>routing name</th><th>URL</th><th></th></tr>'
+            f'<table class="ftbl"><tr><th></th><th>type</th><th>routing name</th><th>URL</th><th></th></tr>'
             f'{trs}</table></div>')
 
 
@@ -2757,8 +2807,9 @@ def _facet_status(b: Optional[dict], fac: dict) -> str:
     bid = _bid(fac)
     k = f"fst-{_esc(bid)}"
     if b is None:
-        return (f'<div class="fstatus" data-k="{k}"><p class="muted">Not live yet — the '
-                "gateway has not picked this facet up (a moment after a Save).</p></div>")
+        return (f'<div class="fstatus fstrip" data-k="{k}"><div class="fs-main">'
+                '<div class="fs-facts">Not live yet — the gateway has not picked this facet '
+                "up (a moment after a Save).</div></div></div>")
     st, why = facet_state(b)
     kind = {"ok": "ok", "bad": "bad", "off": "muted", "warn": "warn"}[st]
     if not b.get("healthy") and b.get("enabled") and st == "bad":
@@ -2786,10 +2837,10 @@ def _facet_status(b: Optional[dict], fac: dict) -> str:
                      confirm=f"Take {b['name']} offline once idle? New requests stop now; "
                              "in-flight requests finish first.")
     else:
-        acts += _btn("Bring online", f"/ui/backends/enable?id={q}", sm=True,
+        acts += _btn("Bring online", f"/ui/backends/enable?id={q}", "secondary", sm=True,
                      title="Enable — the next discovery poll puts it into routing")
     if b.get("type") == "comfyui" and b.get("enabled"):
-        acts += _btn("Restart ComfyUI", f"/ui/backends/restart?id={q}", "secondary", sm=True,
+        acts += _btn("Restart ComfyUI", f"/ui/backends/restart?id={q}", "danger", sm=True,
                      title="Restart the ComfyUI service (ComfyUI-Manager reboot)",
                      confirm=f"Restart ComfyUI on {b['name']}? Pending prompts there are lost.")
     if b.get("type") == "runpod" and b.get("enabled"):
@@ -2800,10 +2851,13 @@ def _facet_status(b: Optional[dict], fac: dict) -> str:
     side = _side_fact(b)                # shown as the per-side badges, not twice
     facts = " · ".join(x for x in _facet_facts(b) if not side or x != side)
     # the routing line, unless the state badge already says it ("disabled — not in routing")
-    rt = "" if routing in why else f' <span class="muted">· {_esc(routing)}</span>'
-    return (f'<div class="fstatus" data-k="{k}"><p>{badge}{rt}'
-            f'</p>{_side_badges(b)}<p class="hint" style="margin:2px 0 6px">{_esc(facts)}</p>'
-            + (f'<div class="tacts">{acts}</div>' if acts else "")
+    rt = "" if routing in why else f'<span class="muted">{_esc(routing)}</span>'
+    # ONE strip under the tab header: state, routing and facts left, the actions right
+    return (f'<div class="fstatus fstrip" data-k="{k}"><div class="fs-main">'
+            f'<div class="fs-state">{badge}{rt}</div>{_side_badges(b)}'
+            + (f'<div class="fs-facts">{_esc(facts)}</div>' if facts else "")
+            + "</div>"
+            + (f'<div class="fs-acts">{acts}</div>' if acts else "")
             + "</div>")
 
 
@@ -2843,9 +2897,8 @@ def _facet_form(fac: dict, row: dict, err: str = "", raw: Optional[dict] = None,
            f'<input type="hidden" name="groups" value="{_esc(" ".join(groups))}">')
     cmod = adapters.cloud_module(t) if t in adapters.CLOUD_TYPES else None
     num = lambda x: str(int(x)) if float(x) == int(x) else str(x)
-    out = (f'<form action="/ui/backends/save" method="post" data-guard>{hid}'
-           f'<div class="formbar"><h3>{_esc(_facet_type_label(t))} · {_esc(fac.get("name"))}</h3>'
-           f'{_btn("Save", submit=True)}</div>'
+    out = (f'<form id="{_facet_form_id(bid)}" action="/ui/backends/save" method="post" '
+           f'data-guard>{hid}'
            + _form_err(err)
            + _field("routing name", _inp("name", g("name")),
                     hint="The name aliases, the model list (<code>name/model</code>) and the logs "
@@ -3069,6 +3122,28 @@ def _managed_service_fields(fac: dict, t: str) -> str:
     return out
 
 
+def _pane_head(title: str, form_id: str = "") -> str:
+    """A backend tab's header line, the first thing in its pane: 'title' (raw HTML — the
+    caller escapes) left and, with 'form_id', that form's Save in the top-right corner.
+    The button sits OUTSIDE the form (the header is above the live status strip, the
+    form under data-live-skip below it), so it names its form (form="…"); the POST is
+    the form's own. Sticky inside the scrolling detail column (.phead)."""
+    save = _btn("Save", submit=True, form=form_id) if form_id else ""
+    return f'<div class="phead"><h3>{title}</h3>{save}</div>'
+
+
+def _general_form_id(row_name: str) -> str:
+    return "gf-" + _pid(row_name)
+
+
+def _facet_form_id(bid: str) -> str:
+    return "ff-" + _pid(bid)
+
+
+def _power_form_id(row_name: str) -> str:
+    return "pf-" + _pid(row_name)
+
+
 def _facet_caption(fac: dict, row: dict) -> str:
     """A facet tab's caption: the type label, plus the routing name when it differs from
     the row's name or the row has several facets of that type."""
@@ -3097,9 +3172,9 @@ def _backend_detail(row: dict, bmap: dict, tab: str = "", *, general: str = "",
     head = [("general", "General")]
     if mname:
         head.append(("managed", "Managed host"))
-    if show_power:
-        head.append(("power", "Power"))
-    tabs = head + [(_tab_key(f), _facet_caption(f, row)) for f in facets]
+    # Power is the LAST tab (before "+ facet"): it acts on the device under the facets
+    tabs = (head + [(_tab_key(f), _facet_caption(f, row)) for f in facets]
+            + ([("power", "Power")] if show_power else []))
     keys = [k for k, _l in tabs]
     first = tab if tab in keys else "general"
     btns = "".join(
@@ -3117,22 +3192,26 @@ def _backend_detail(row: dict, bmap: dict, tab: str = "", *, general: str = "",
                       + ("" if k == first else ' style="display:none"') + ">")
     lab = f' <span class="muted">{_esc(row.get("label"))}</span>' if row.get("label") else ""
     mg = (" " + _badge(f"managed host {mname}", "muted")) if mname else ""
-    out = (f'<div class="formbar"><h2>{_esc(name)}{lab}{mg}</h2></div>'
+    out = (f'<div class="formbar dhead"><h2>{_esc(name)}{lab}{mg}</h2></div>'
            + (f'<p class="hint" role="status">{note}</p>' if note else "")
            + bar
-           + pane("general")
+           + pane("general") + _pane_head("General", _general_form_id(name))
            + f'<div data-live-skip data-k="gform-{_pid(name)}">{general or _general_form(row)}</div>'
            + _facets_table(row, bmap) + _host_delete_block(row) + "</div>")
     if mname:
-        out += pane("managed") + _managed_tab(row, forms.get("managed")) + "</div>"
-    if show_power:
-        out += pane("power") + _power_tab(row, bmap, forms.get("power")) + "</div>"
+        out += (pane("managed") + _pane_head(f"Managed host · {_esc(mname)}")
+                + _managed_tab(row, forms.get("managed")) + "</div>")
     for f in facets:
         k = _tab_key(f)
-        out += (pane(k) + _facet_status(bmap.get(_bid(f)), f)
+        out += (pane(k)
+                + _pane_head(f"{_esc(_facet_type_label(f.get('type', 'openai')))} · "
+                             f"{_esc(f.get('name'))}", _facet_form_id(_bid(f)))
+                + _facet_status(bmap.get(_bid(f)), f)
                 + f'<div data-live-skip data-k="fform-{_pid(k)}">{forms.get(k) or _facet_form(f, row)}</div>'
                 + (_runpod_volume_block(f, forms.get("vol:" + k)) if f.get("type") == "runpod" else "")
                 + "</div>")
+    if show_power:
+        out += pane("power") + _power_tab(row, bmap, forms.get("power")) + "</div>"
     return out
 
 
@@ -3143,35 +3222,42 @@ _MANAGED_FACET_TYPES = ("comfyui", "openai")
 
 
 def _power_tab(row: dict, bmap: dict, form: Optional[str] = None) -> str:
-    """The Power tab (backends v2 phase 5b): live, outside any form, the facet the
-    power control switches — its state line and actions exactly as _power_line offers
-    them (refusals and confirmations included) — and its key / authorized_keys line /
-    host-key pin (_power_keys_block); below, under data-live-skip, ONE form
-    (POST /ui/backends/power-save): which facet, power ssh, port, script. The settings
-    stay STORED on that facet: state, keys and pins are keyed by its backend id."""
+    """The Power tab (backends v2 phase 5b), top to bottom: the header line (title +
+    the form's Save, _pane_head); live, outside any form, the facet the power control
+    switches — its status strip and actions exactly as _power_line offers them
+    (refusals and confirmations included); under data-live-skip ONE form
+    (POST /ui/backends/power-save): which facet, power ssh, port, script; live again,
+    its key / authorized_keys line / host-key pin (_power_keys_block); the explanation
+    last. The settings stay STORED on that facet: state, keys and pins are keyed by
+    its backend id."""
     name = str(row.get("name") or "")
     car = _power_carrier(row)
+    title = "Power control"
+    keys = ""
     if car is not None:
+        title += (f" · {_esc(_facet_type_label(car.get('type', 'openai')))}"
+                  f" · {_esc(car.get('name'))}")
         b = bmap.get(_bid(car))
         line = (_power_line(dict(b, name=b.get("name") or car.get("name"))) if b is not None else "")
-        live = (f'<div class="grouphdr">Power control · {_esc(_facet_type_label(car.get("type", "openai")))}'
-                f' · {_esc(car.get("name"))}</div>'
-                + (line or ("<p class='muted'>Not live yet — the gateway has not picked the "
-                            "facet up (a moment after a Save).</p>" if b is None else
-                            "<p class='muted'>No power state yet.</p>"))
-                + _power_keys_block(car, _bid(car)))
+        live = (line or ('<div class="fstrip"><div class="fs-main"><div class="fs-facts">'
+                         + ("Not live yet — the gateway has not picked the facet up (a moment "
+                            "after a Save)." if b is None else "No power state yet.")
+                         + "</div></div></div>"))
+        keys = _power_keys_block(car, _bid(car))
     else:
         live = ("<p class='hint'>No facet of this backend has power control yet: choose the "
                 "facet whose device a person switches off by hand, set <b>power ssh</b> and "
                 "Save.</p>")
-    return (f'<div data-k="ptab-{_pid(name)}">{live}</div>'
-            f'<div data-live-skip data-k="pform-{_pid(name)}">{form or _power_form(row)}</div>')
+    return (_pane_head(title, _power_form_id(name))
+            + f'<div data-k="ptab-{_pid(name)}">{live}</div>'
+            f'<div data-live-skip data-k="pform-{_pid(name)}">{form or _power_form(row)}</div>'
+            + keys + _POWER_NOTE)
 
 
 def _power_form(row: dict, vals: Optional[dict] = None, err: str = "") -> str:
     """The Power tab's form: the facet select (the backend's _power_facets, the one
     with power_ssh preselected) and the three fields of that facet. 'vals' = a refused
-    Save's typed values (shown as typed)."""
+    Save's typed values (shown as typed). Its Save is the pane header's (form=…)."""
     name = str(row.get("name") or "")
     facs = _power_facets(row)
     car = _power_carrier(row)
@@ -3180,9 +3266,9 @@ def _power_form(row: dict, vals: Optional[dict] = None, err: str = "") -> str:
     src = v if vals is not None else (car or {})
     opts = [(_bid(f), f"{_facet_type_label(f.get('type', 'openai'))} · {f.get('name')}") for f in facs]
     return _scope_ids(
-        f'<form action="/ui/backends/power-save" method="post" data-guard>'
-        f'<input type="hidden" name="row" value="{_esc(name)}">'
-        f'<div class="formbar"><h3>Power</h3>{_btn("Save", submit=True)}</div>'
+        f'<form id="{_power_form_id(name)}" action="/ui/backends/power-save" method="post" '
+        f'data-guard><input type="hidden" name="row" value="{_esc(name)}">'
+        '<div class="grouphdr">Settings</div>'
         + _form_err(err)
         + _field("switches facet", _select("facet", opts, cur),
                  hint="The facet whose device is switched off and on. Its settings, key and "
@@ -4280,7 +4366,9 @@ async def _refuse_backend(msg: str, b: dict, f: dict, orig: str, row_name: Optio
     if row is not None and any(_tab_key(x) == key for x in row.get("facets") or []):
         return await _backends_view({"b": row["name"]}, status=400, sel=row["name"], tab=key,
                                     forms={key: form})
-    return await _backends_view({}, detail=form, status=400)
+    head = _pane_head(f"{_esc(_facet_type_label(otype))} · {_esc(oname)}",
+                      _facet_form_id(orig or _bid(shown)))
+    return await _backends_view({}, detail=head + form, status=400)
 
 
 # What a delete clears, and what it deliberately does not — the wording the confirm
@@ -5530,7 +5618,7 @@ def _volume_form(entry: dict, err: str = "", bid: str = "") -> str:
     return _scope_ids('<form method="post" action="/ui/volumes/save" data-guard>'
             + ('<input type="hidden" name="new" value="1">' if new else '')
             + (f'<input type="hidden" name="bid" value="{_esc(bid)}">' if bid else '')
-            + (f'<div class="formbar"><h3>{"Create a volume" if new else "Volume " + _esc(name)}</h3>'
+            + (f'<div class="sechead"><h3>{"Create a volume" if new else "Volume " + _esc(name)}</h3>'
                + _btn("Create" if new else "Save", submit=True) + '</div>' if bid else
                f'<div class="formbar"><h2>{"New RunPod volume" if new else "RunPod volume"}</h2>'
                + _btn("Save", submit=True) + _btn("Cancel", "/ui/backends", "secondary") + '</div>')
@@ -5713,7 +5801,9 @@ def _managed_host_form(name: str = "", new: bool = True, provider: str = "",
     out = ('<form action="/ui/hosts/managed/save" method="post" data-guard>'
            + ('<input type="hidden" name="new" value="1">' if new else
               f'<input type="hidden" name="host" value="{_esc(name)}">')
-           + (f'<div class="formbar"><h3>Settings · what to rent</h3>{_btn("Save", submit=True)}</div>'
+           # embedded: the SECTION's header line (.sechead), its Save right-aligned — the
+           # tab's own header line (_pane_head) heads the host card above it
+           + (f'<div class="sechead"><h3>Settings · what to rent</h3>{_btn("Save", submit=True)}</div>'
               if embedded else
               f'<div class="formbar"><h2>{_esc(head)}</h2>'
               f'{_btn("Save", submit=True)}{_btn("Cancel", "/ui/backends", "secondary")}</div>')

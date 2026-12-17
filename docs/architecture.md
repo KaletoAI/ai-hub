@@ -1892,13 +1892,25 @@ outside a backend); above it one line per managed host no row is linked to
 both may bill — each opening its card alone (`?mhost=<name>`, `?vol=<name>`, live,
 the form under `data-live-skip`). Right: the open backend (`_backend_detail`) — tab
 bar `#btabs` with General, **Managed host** (key `managed`, when the row has
-`managed`), **Power** (key `power`, when `_power_facets` is not empty), one tab per
-facet (key `f:<type>:<name>`, caption = type label, plus the routing name when the row
-has two of that type or it differs from the row) and a `+` (`/ui/backends/facet-add`,
-POST; on a managed row "+ service" offering comfyui/openai only) — each tab ITS OWN
-form inside a `data-live-skip` subtree, the status blocks (`_facet_status`: badges,
-routing, the drain/cancel/bring-online actions — respecting the power lock —, restart
-ComfyUI, RunPod probe) and the facets table outside it and keyed. A composite account
+`managed`), one tab per facet (key `f:<type>:<name>`, caption = type label, plus the
+routing name when the row has two of that type or it differs from the row), **Power**
+LAST (key `power`, when `_power_facets` is not empty — it acts on the device under
+every facet) and a `+` (`/ui/backends/facet-add`, POST; on a managed row "+ service"
+offering comfyui/openai only) — each tab ITS OWN form inside a `data-live-skip` subtree,
+the status blocks (`_facet_status`: badges, routing, the drain/cancel/bring-online
+actions — respecting the power lock —, restart ComfyUI, RunPod probe) and the facets
+table outside it and keyed. Every pane opens with ONE header line (`_pane_head`, `.phead`,
+sticky in the detail column; the backend's name bar above scrolls away): title left, the
+tab's Save top-right. That Save sits OUTSIDE its form (the live status strip comes between
+them), so it names the form (`form="gf-|ff-|pf-<pid>"`, `_general_form_id` /
+`_facet_form_id` / `_power_form_id`) — the POST is the form's own, and implicit
+submission still finds it as the form's default button. A pane with a second form (the
+managed host's settings, a RunPod volume) heads that section with `.sechead`, its own
+button right-aligned. A facet's live state and the power control's are ONE strip
+(`.fstrip`) under the header: state + facts left, small secondary actions right
+(Restart ComfyUI and Switch off in the danger style). The Power tab reads header →
+strip → Settings form → Key and host key → the explanation (`_POWER_NOTE`).
+`test_backends_pane_layout.py`. A composite account
 (`DYNAMIC_CATALOG_TYPES`) stays ONE facet with ONE table symbol; its form heads two
 `fieldset.tblock` sections, **Chat** (llm + sampling) and **Media** (cloud) — every field
 still rendered, nothing new stored — and its status block shows one badge per side
@@ -4503,9 +4515,16 @@ alias names under "all chat" silently refused next week's alias — a 403 and a 
 per request for chat aliases, media aliases and LLM backends added later, the catalog
 following them, the box submitting the token, and saving dropping covered names).
 `test_ui_look.py` also pins the field rows reported after the review deploy: an input
-keeps 220 px and its buttons wrap (the API key shrank to 82 px), a hint is indented by
-padding (100 % + margin was cut off), a narrow column stacks label over control, list
-settings take the whole column, and Logout is a button.
+keeps 220 px and its buttons wrap (the API key shrank to 82 px), a hint sits UNDER its
+control in the control's grid column (`.field` is a 2-column grid since 2026-12-17: the
+flex row put a max-width-capped hint beside the control in a pane wider than ~770 px and
+squeezed the control to a sliver), a narrow column stacks label over control, list
+settings take the whole column, and Logout is a button. In the backend panes the control
+takes the whole column (`.bpane .field>.control{max-width:none}`, numbers capped at
+280 px) and hints/paragraphs use the full width.
+`test_backends_pane_layout.py` (every backend pane starts with its header line, whose
+Save names a form of THAT pane posting to its own action; Power is the last tab; the
+managed host's settings Save heads its own section).
 `test_aliases_tab.py` (the Aliases tab replaced two tabs, so every old URL is somebody's
 bookmark: a redirect that drops the query opens an EMPTY editor instead of the alias it
 named, a sub-tab still listed but gone renders a blank page, and an overview that is no
