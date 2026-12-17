@@ -318,7 +318,9 @@ class RenderedPages(_Store):
     def test_pages_do_offer_their_actions_as_post_buttons(self):
         pages = self._crawl()
         want = {OPEN: "/ui/backends/drain", "/ui/users": "/ui/users/delete",
-                "/ui/reasoning": "/ui/reasoning/toggle", "/ui/aliases?sub=media": "/ui/mapping/copy",
+                "/ui/reasoning": "/ui/reasoning/toggle",
+                # the list rows carry no buttons any more: Copy/Delete sit in the editors
+                PAGES[5]: "/ui/mapping/copy", PAGES[3]: "/ui/chat/delete",
                 "/ui/playground?sub=voice": "/ui/playground/voice-ship"}
         for url, action in want.items():
             fa = [a.get("formaction", "") for t, a in _tags(pages[url]) if t == "button"]

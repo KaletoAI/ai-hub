@@ -425,7 +425,28 @@ tr.brow.sel td{background:var(--sel)}
 a.rowlink{color:var(--text-hi);font-weight:600;text-decoration:none}
 a.rowlink::after{content:"";position:absolute;inset:0}
 a.fdots{position:relative;z-index:1;color:inherit;text-decoration:none}
-.ffacet{white-space:nowrap;margin-right:10px;font-size:12px}
+/* A facet in the backends table: its name on a sign FILLED in its state colour
+   (facet_state/host_state decide the colour; dark text on the three bright fills). */
+.ffacet{display:inline-block;white-space:nowrap;margin:2px 5px 2px 0;padding:2px 9px;border-radius:6px;font-size:13px;font-weight:600;line-height:1.4}
+.ffacet.ok{background:var(--ok);color:#0b1a10}.ffacet.bad{background:var(--bad);color:#1f0b0b}
+.ffacet.warn{background:var(--warn);color:#1f1806}.ffacet.off{background:#3a414b;color:var(--text)}
+/* The list tables (backends, chat + media aliases): a row is selected by a click
+   anywhere on it (a.rowlink), searched by the #sf input above, sorted by its head. */
+.tfilter{width:100%;box-sizing:border-box;margin:0 0 8px}
+/* Alias tables: the name and the task show whole (a very long name is cut at 240px);
+   the long columns (targets, backends, mapping) share what is left, cut with an
+   ellipsis (full text in the title) — the max-width:0 trick keeps them from widening
+   the table. In a narrow list column (the media editor's three columns) they go. */
+table.ltable td.nm{white-space:nowrap;max-width:240px;overflow:hidden;text-overflow:ellipsis}
+table.ltable td.ell{max-width:0;width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+table.ltable .nw{white-space:nowrap}
+/* an address breaks only after a dot (<wbr>), never inside a number */
+table.btable td.addr{overflow-wrap:normal}
+/* a name breaks at its hyphens, never inside a word (the address gives way first) */
+table.btable td:first-child{overflow-wrap:normal;word-break:normal}
+/* an alias editor's head (Save … Copy, Delete) wraps instead of clipping its last buttons */
+.formbar.wrap{flex-wrap:wrap}
+@container (max-width:420px){table.ltable .opt{display:none}}
 .fdot{margin-right:3px}.fdot.ok{color:var(--ok)}.fdot.bad{color:var(--bad)}
 .fdot.off{color:var(--muted)}.fdot.warn{color:var(--warn)}
 .item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 4px;border-bottom:1px solid var(--line)}
@@ -1000,7 +1021,10 @@ _CONFIRM_JS = (_CONFIRM_JS[:-len("</script>")] + _ACTION_JS + _COPY_JS + _TPL_JS
 
 
 def _page(title: str, body: str, active: str = "", refresh: Optional[int] = None,
-          nologin: bool = False, subnav: str = "") -> str:
+          nologin: bool = False, subnav: str = "", scripts: str = "") -> str:
+    # `scripts`: page scripts emitted after </main> on EVERY render of the view (the
+    # list tables' _FILTER_JS) — never inside <main>, which a live page must keep free
+    # of <script>s (the morph would drop one that appears later).
     # `refresh` no longer reloads the page. It marks <main> as live and _LIVE_JS
     # polls this same URL and MORPHS the new <main> into the old one — the container
     # is never replaced, so scroll position, sort order, a half-typed filter, an
@@ -1015,7 +1039,7 @@ def _page(title: str, body: str, active: str = "", refresh: Optional[int] = None
             f'<meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{_esc(title)} · AI-Hub</title>'
             f"<style>{_CSS}</style></head><body>{head}{subnav}<main{live}>{body}</main>"
-            f"{_CONFIRM_JS}{_SCROLL_JS}{_SORT_JS}{_TABS_JS}{_LIVE_JS}</body></html>")
+            f"{scripts}{_CONFIRM_JS}{_SCROLL_JS}{_SORT_JS}{_TABS_JS}{_LIVE_JS}</body></html>")
 
 
 # Quoted attribute values are skipped whole: an inline handler may hold a `>`
@@ -2192,8 +2216,8 @@ def host_state(v) -> tuple:
 def _host_symbol(name: str, v) -> str:
     """The managed host itself in the table: a dot + 'host', before the facets."""
     st, why = host_state(v)
-    return (f'<span class="ffacet" title="{_esc(f"managed host {name}: {why}")}" '
-            f'data-state="{st}"><span class="fdot {st}">■</span>host</span>')
+    return (f'<span class="ffacet {st}" title="{_esc(f"managed host {name}: {why}")}" '
+            f'data-state="{st}">host</span>')
 
 
 def _facet_eff_url(fac: dict, row: dict) -> str:
@@ -2336,17 +2360,20 @@ def _side_badges(b: dict) -> str:
             f'{one("Media", sides[1])}</p>')
 
 
-def _facet_symbol(b: Optional[dict], fac: dict) -> str:
-    """One facet in the table: a coloured dot + the short type label, its state and
-    facts in the tooltip. 'b' = the live summary (None: not live yet — grey)."""
+def _facet_symbol(b: Optional[dict], fac: dict, named: bool = False) -> str:
+    """One facet in the table: the short type label on a sign filled in its state
+    colour (+ the facet's name when 'named' — the row has two facets of that type),
+    its state and facts in the tooltip. 'b' = the live summary (None: not live yet —
+    grey)."""
     if b is None:
         st, why, facts = "off", "not live yet", []
     else:
         (st, why), facts = facet_state(b), _facet_facts(b)
     tip = " · ".join([f"{fac.get('name')} ({fac.get('type', 'openai')}): {why}"] + facts)
-    return (f'<span class="ffacet" title="{_esc(tip)}" data-state="{st}">'
-            f'<span class="fdot {st}">●</span>'
-            f'{_esc(_facet_type_label(fac.get("type", "openai")))}</span>')
+    text = _facet_type_label(fac.get("type", "openai"))
+    if named:
+        text += f" · {fac.get('name')}"
+    return f'<span class="ffacet {st}" title="{_esc(tip)}" data-state="{st}">{_esc(text)}</span>'
 
 
 def _backends_table(rows: list, bmap: dict, sel: str, hviews: Optional[dict] = None) -> str:
@@ -2366,16 +2393,51 @@ def _backends_table(rows: list, bmap: dict, sel: str, hviews: Optional[dict] = N
         mg = (" " + _badge("managed", "muted", f"managed host {r.get('managed')}")
               if r.get("managed") else "")
         facets = sorted(r.get("facets") or [], key=lambda f: (str(f.get("type")), str(f.get("name"))))
-        dots = ("".join(_facet_symbol(bmap.get(_bid(f)), f) for f in facets)
+        per_type: dict = {}
+        for f in facets:
+            t = str(f.get("type", "openai"))
+            per_type[t] = per_type.get(t, 0) + 1
+        dots = ("".join(_facet_symbol(bmap.get(_bid(f)), f,
+                                      named=per_type[str(f.get("type", "openai"))] > 1)
+                        for f in facets)
                 or '<span class="muted">no facets</span>')
+        states = [facet_state(bmap[_bid(f)])[0] if bmap.get(_bid(f)) is not None else "off"
+                  for f in facets]
         if r.get("managed"):
             dots = _host_symbol(str(r["managed"]), hviews.get(r["managed"])) + dots
-        trs += (f'<tr class="brow{" sel" if name == sel else ""}" data-k="brow-{_esc(name)}">'
+            states.append(host_state(hviews.get(r["managed"]))[0])
+        worst = min((_STATE_RANK.get(s, 3) for s in states), default=len(_STATE_RANK))
+        # the filter reads the row's text + data-ft: facet names a sign does not show
+        ft = " ".join(f"{f.get('name')} {f.get('type', 'openai')}" for f in facets)
+        addr = str(r.get("address") or "")
+        asv = _addr_sort_value(addr)
+        asv = f' data-sv="{asv}"' if asv is not None else ""
+        trs += (f'<tr class="brow{" sel" if name == sel else ""}" data-k="brow-{_esc(name)}" '
+                f'data-ft="{_esc(ft)}">'
                 f'<td><a class="rowlink" href="{href}">{_esc(name)}</a>{lab}{mg}</td>'
-                f'<td>{_esc(r.get("address") or "")}</td>'
-                f'<td><a class="fdots" href="{href}" tabindex="-1">{dots}</a></td></tr>')
-    return (f'<table class="btable" data-sk="backends"><tr><th>name</th><th>address</th>'
-            f'<th>facets</th></tr>{trs}</table>')
+                f'<td class="addr"{asv}>{_esc(addr).replace(".", ".<wbr>")}</td>'
+                f'<td data-sv="{worst}"><a class="fdots" href="{href}" tabindex="-1">{dots}</a></td></tr>')
+    return ('<input id="sf" class="box tfilter" data-fk="backends" autocomplete="off" '
+            'oninput="sfRun()" placeholder="filter backends…" aria-label="filter backends">'
+            '<table class="btable sortable filterable" data-sk="backends"><tr><th>name</th>'
+            f'<th>address</th><th title="worst state first">facets</th></tr>{trs}</table>')
+
+
+# Sort value of a row's facet cell: its WORST state first (bad, warn, ok, off; a row
+# without facets last) — the rows that need attention come to the top.
+_STATE_RANK = {"bad": 0, "warn": 1, "ok": 2, "off": 3}
+
+
+def _addr_sort_value(addr: str) -> Optional[int]:
+    """A numeric sort value for an IPv4 address (with an optional :port), so .9 sorts
+    before .10; None for a hostname — that cell sorts by its text, after every IP."""
+    m = re.fullmatch(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::(\d{1,5}))?", addr.strip())
+    if not m or any(int(x) > 255 for x in m.groups()[:4]):
+        return None
+    ip = 0
+    for x in m.groups()[:4]:
+        ip = ip * 256 + int(x)
+    return ip * 65536 + int(m.group(5) or 0)
 
 
 def _scope_ids(markup: str, pfx: str) -> str:
@@ -3707,7 +3769,10 @@ async def _backends_view(qp, detail: Optional[str] = None, status: int = 200,
     live = 4 if draining_now else (2 if scan_st.get("running") else
                                    (3 if (host_busy or probing or vol_busy or power_busy)
                                     else (5 if open_live else None)))
-    return HTMLResponse(_page("Backends", body, "backends", refresh=None if static else live),
+    # _FILTER_JS (the table's search) after </main>, on every render: a live page
+    # gains no <script> later, and the cards' "no script in <main>" holds
+    return HTMLResponse(_page("Backends", body, "backends", refresh=None if static else live,
+                              scripts=_FILTER_JS),
                         status_code=status)
 
 
@@ -7061,6 +7126,28 @@ def _chat_new_form(vals: Optional[dict] = None, err: str = "") -> str:
             + "</form>" + _priced_datalist("cm_all", all_models, prices) + _alias_picker_script({"cm_all": ""}))
 
 
+def _chat_delete_btn(alias: str) -> str:
+    """The editor head's Delete (it was the list row's ✕): only a UI entry has one —
+    over a config alias it removes the override, a config-only alias has nothing to
+    delete. A POST action button (the page's action form), confirmed first."""
+    ui = store.list_chat_aliases()
+    if alias not in ui:
+        return ""
+    lbl = ("Delete override (revert to config)" if alias in _config_chat_aliases()
+           else f"Delete {alias}?")
+    return _btn("✕ Delete", f"/ui/chat/delete?alias={_q(alias)}", "danger", confirm=lbl,
+                title=lbl if alias in _config_chat_aliases() else "Delete this alias")
+
+
+def _media_alias_btns(alias: str) -> str:
+    """The media editor head's Copy and Delete (they were the list row's ❐/✕) — POST
+    action buttons through the page's action form; Delete confirmed first."""
+    return (_btn("❐ Copy", f"/ui/mapping/copy?alias={_q(alias)}", "secondary",
+                 title="Copy this alias under a new name")
+            + _btn("✕ Delete", f"/ui/mapping/delete?alias={_q(alias)}", "danger",
+                   confirm=f"Delete {alias}?", title="Delete this alias"))
+
+
 def _chat_editor(alias: str, raw: Optional[dict] = None, err: str = "") -> str:
     """Editor for an existing alias — same logic as the Mapping editor: a list of
     assigned backends, each with the model to use there; add via dropdown, remove via
@@ -7156,8 +7243,8 @@ def _chat_editor(alias: str, raw: Optional[dict] = None, err: str = "") -> str:
         + "</details>")
     return ('<form action="/ui/chat/save" method="post" data-guard>'
             f'<input type="hidden" name="orig" value="{_esc(alias)}">'
-            f'<div class="formbar"><h2>Edit Chat Alias</h2>{_btn("Save", submit=True)}'
-            f'{_btn("Cancel", "/ui/aliases", "secondary")}</div>'
+            f'<div class="formbar wrap"><h2>Edit Chat Alias</h2>{_btn("Save", submit=True)}'
+            f'{_btn("Cancel", "/ui/aliases", "secondary")}{_chat_delete_btn(alias)}</div>'
             + _form_err(err)
             + _field("alias name", _inp("alias", r.get("alias", alias) if raw is not None else alias,
                                         placeholder="fast"), short=True)
@@ -7625,40 +7712,54 @@ def _mapping_list(cedit: str, iedit: str, sub: str = "chat") -> str:
     return _mapping_list_chat(cedit)
 
 
+def _list_search(fk: str, placeholder: str) -> str:
+    """The #sf input above a list table — its own stable filter key (data-fk, see
+    _FILTER_JS), so the typed text survives the row clicks that change the query."""
+    return (f'<input id="sf" class="box tfilter" data-fk="{_esc(fk)}" autocomplete="off" '
+            f'oninput="sfRun()" placeholder="{_esc(placeholder)}" aria-label="{_esc(placeholder)}">')
+
+
 def _mapping_list_chat(cedit: str) -> str:
-    # Chat group (config + UI-managed, merged)
+    """Chat aliases (config + UI-managed, merged) as a table: alias | source | targets.
+    No buttons — a click on the row opens the editor (?cedit=), which carries Delete;
+    sortable by its head, searched by the input above it."""
     cfg, ui = _config_chat_aliases(), store.list_chat_aliases()
-    chat_items = ""
+    trs = ""
     for name in sorted(set(cfg) | set(ui)):
         in_ui = name in ui
         val = ui.get(name) if in_ui else cfg.get(name)
         src = (_badge("ui", "ok", "Defined/edited in this UI (stored in the gateway; overrides config.yaml)")
                if in_ui else
                _badge("config", "muted", "From config.yaml (read-only base; Edit creates a UI override)"))
-        specs = [("✎", f"/ui/aliases?cedit={_q(name)}", "secondary", "Edit")]
-        if in_ui:
-            lbl = "Delete override (revert to config)" if name in cfg else f"Delete {name}?"
-            specs.append(("✕", f"/ui/chat/delete?alias={_q(name)}", "danger", "Delete", lbl))
-        chat_items += _item(f"{_esc(name)} {src}", _chat_summary(val), _icon_acts(*specs),
-                            sel=(name == cedit))
-    chat_items = chat_items or "<p class='muted'>No chat aliases — + Chat alias.</p>"
+        summ = _chat_summary(val)
+        trs += (f'<tr class="brow{" sel" if name == cedit else ""}" data-k="calias-{_esc(name)}">'
+                f'<td class="nm" title="{_esc(name)}"><a class="rowlink" '
+                f'href="/ui/aliases?cedit={_q(name)}">{_esc(name)}</a></td>'
+                f'<td class="nw">{src}</td>'
+                f'<td class="ell muted opt" title="{_esc(summ)}">{_esc(summ)}</td></tr>')
+    table = (_list_search("aliases-chat", "filter chat aliases…")
+             + '<table class="btable ltable sortable filterable" data-sk="aliases-chat">'
+               f'<tr><th>alias</th><th>source</th><th class="opt">targets</th></tr>{trs}</table>'
+             if trs else "<p class='muted'>No chat aliases — + Chat alias.</p>")
     bar = ('<div class="bar"><h2>Chat aliases</h2>'
            f'<div style="display:flex;gap:8px">{_btn("+ Chat alias", "/ui/aliases?cnew=1")}</div></div>')
     legend = ("<p class='hint' style='margin:2px 0 6px'>"
               + _badge("config") + " from config.yaml · "
               + _badge("ui", "ok") + " created/edited here (overrides config)</p>")
-    return bar + legend + chat_items
+    return bar + legend + table
 
 
 def _mapping_list_media(iedit: str) -> str:
-    """Generation aliases (image/video/audio/mesh), grouped by task.
+    """Generation aliases (image/video/audio/mesh) as a table: alias | task | backends |
+    mapping (or a cloud alias's endpoint). No buttons — a click on the row opens the
+    editor (?edit=), which carries Copy and Delete.
 
-    Flat, the list runs to dozens of entries in which a text2img workflow sits
-    between two rigging ones. Grouping by `task` is what you actually navigate by —
-    you come here to edit "one of the mesh flows", not "the 14th alias". Groups
-    follow _TASK_OPTIONS order (the pipeline's own order: image → video → mesh),
-    anything unrecognised trails alphabetically so a typo'd task stays visible
-    instead of silently vanishing."""
+    The default order is by task, then alias: you come here to edit "one of the mesh
+    flows", not "the 14th alias". Tasks follow _TASK_OPTIONS order (the pipeline's own
+    order: image → video → mesh), anything unrecognised trails alphabetically so a
+    typo'd task stays visible instead of silently vanishing. The task cell carries that
+    position as data-sv, so a click on "task" gives back exactly this order (the group
+    headers it replaces could not be sorted)."""
     by_task: dict[str, list] = {}
     for alias, cands in sorted(store.list_aliases().items()):
         by_task.setdefault((cands[0].get("task") or "").strip() or "—", []).append((alias, cands))
@@ -7666,29 +7767,31 @@ def _mapping_list_media(iedit: str) -> str:
     order = [t for t in _TASK_OPTIONS if t in by_task]
     order += sorted(t for t in by_task if t not in _TASK_OPTIONS)
 
-    body = ""
+    trs, pos = "", 0
     for task in order:
-        entries = by_task[task]
-        body += (f'<div class="grouphdr">{_esc(task)} '
-                 f'<span class="muted" style="font-weight:normal">{len(entries)}</span></div>')
-        for alias, cands in entries:
+        for alias, cands in by_task[task]:
             c = cands[0]
             k = adapters.cloud_kind(c)      # a cloud alias has an endpoint where a workflow has a mapping
             mapped = (f"{k} · {adapters.cloud_module(k).endpoint_of(c)}" if k
                       else ", ".join((c.get("mapping") or {}).keys()) or "auto")
             backends = ", ".join(x.get("backend", "") for x in cands)
-            acts = _icon_acts(
-                ("✎", f"/ui/aliases?edit={_q(alias)}", "secondary", "Edit"),
-                ("❐", f"/ui/mapping/copy?alias={_q(alias)}", "secondary", "Copy"),
-                ("✕", f"/ui/mapping/delete?alias={_q(alias)}", "danger", "Delete", f"Delete {alias}?"))
-            # the task is the group header now — the row shows what differs within it
-            body += _item(_esc(alias), f"{backends} · {mapped}", acts, sel=(alias == iedit))
-    body = body or "<p class='muted'>No workflows — + Workflow.</p>"
+            trs += (f'<tr class="brow{" sel" if alias == iedit else ""}" data-k="malias-{_esc(alias)}">'
+                    f'<td class="nm" title="{_esc(alias)}"><a class="rowlink" '
+                    f'href="/ui/aliases?edit={_q(alias)}">{_esc(alias)}</a></td>'
+                    f'<td class="nw" data-sv="{pos}">{_esc(task)}</td>'
+                    f'<td class="ell muted opt" title="{_esc(backends)}">{_esc(backends)}</td>'
+                    f'<td class="ell muted opt" title="{_esc(mapped)}">{_esc(mapped)}</td></tr>')
+            pos += 1
+    table = (_list_search("aliases-media", "filter media aliases…")
+             + '<table class="btable ltable sortable filterable" data-sk="aliases-media">'
+               '<tr><th>alias</th><th>task</th><th class="opt">backends</th>'
+               f'<th class="opt">mapping / endpoint</th></tr>{trs}</table>'
+             if trs else "<p class='muted'>No workflows — + Workflow.</p>")
     bar = ('<div class="bar"><h2>Media workflows</h2>'
            f'<div style="display:flex;gap:8px">'
            f'{_btn("⬇ Export all", "/ui/mapping/export-all", "secondary", title="Download all cleaned workflows as a zip")}'
            f'{_btn("+ Workflow", "/ui/aliases?new=1")}</div></div>')
-    return bar + body
+    return bar + table
 
 
 async def mapping_page(request: Request):
@@ -7756,7 +7859,9 @@ async def _mapping_view(qp, detail: Optional[str] = None, err: str = "",
                      if b.get("type") in adapters.GEN_TYPES}
             detail = _routing_gen_body(bmeta, (qp.get("backend") or "").strip() or None)
         body = cols(list_html, detail)
-    return HTMLResponse(_page("Aliases", body, "aliases", subnav=_subnav("aliases", sub)),
+    # _FILTER_JS once, for the list's #sf (the right column renders no other)
+    return HTMLResponse(_page("Aliases", body, "aliases", subnav=_subnav("aliases", sub),
+                              scripts=_FILTER_JS),
                         status_code=status)
 
 
@@ -8738,9 +8843,9 @@ def _cloud_editor(kind: str, alias: str, cands: list, saved: bool = False, taken
     ign_hint = (" " + " / ".join(f"<code>{_esc(n)}</code>" for n in ignored)
                 + " are accepted and ignored.") if ignored else ""
     return (f'<form action="/ui/mapping/cloud-update" method="post" data-guard><input type="hidden" name="alias" value="{_esc(alias)}">'
-            f'<div class="formbar"><h2 style="margin:0">{_esc(alias)}</h2>'
+            f'<div class="formbar wrap"><h2 style="margin:0">{_esc(alias)}</h2>'
             f'{_btn("Save", submit=True)}{_btn("Cancel", "/ui/aliases?sub=media", "secondary")}'
-            + _saved_chip(saved, taken, err) + "</div>"
+            + _media_alias_btns(alias) + _saved_chip(saved, taken, err) + "</div>"
             + _field("alias name", _inp("new_alias", (raw or {}).get("new_alias", alias)), short=True)
             + (_field("task", "text2img") + '<input type="hidden" name="task" value="text2img">'
                if image_api else _field("task", _task_select(cur_task), short=True))
@@ -8853,10 +8958,10 @@ async def _alias_editor(alias: str, saved: bool = False, taken: str = "", err: s
                 if raw is not None and "frames_snap" in raw else
                 str(next((c.get("frames_snap") for c in cands if c.get("frames_snap")), "") or ""))
     form = (f'<form action="/ui/mapping/update" method="post" data-guard><input type="hidden" name="alias" value="{_esc(alias)}">'
-            f'<div class="formbar"><h2 style="margin:0">{_esc(alias)}</h2>'
+            f'<div class="formbar wrap"><h2 style="margin:0">{_esc(alias)}</h2>'
             f'{_btn("Save", submit=True)}{_btn("Cancel", "/ui/aliases?sub=media", "secondary")}'
             f'{_btn("⬇ Export", "/ui/mapping/export?alias=" + quote(alias), "secondary", title="Download the gateway-cleaned workflow JSON")}'
-            + _saved_chip(saved, taken, err)
+            + _media_alias_btns(alias) + _saved_chip(saved, taken, err)
             + '</div>'
             + _field("alias name", _inp("new_alias", (raw or {}).get("new_alias", alias)), short=True)
             + _field("task", _task_select(cur_task, _TASK_VIDEO_JS), short=True)
@@ -12408,17 +12513,25 @@ _BOX_STYLE = ("padding:7px 10px;background:var(--input);border:1px solid var(--l
 # morph brings in fresh carry no display style and would otherwise ignore it.
 # The hook is registered outside the `if(i)` guard and no-ops when the view has no
 # #sf input, so it is harmless on a page that never renders one.
-_FILTER_JS = ("<script>(function(){var K='flt:'+location.pathname+location.search;"
+# The key is 'flt:'+path+query — per view. A list whose query changes with every row
+# click (Backends ?b=…, Aliases ?cedit=/?edit=) would start empty after each click, so
+# its input names a stable key in `data-fk` (backends, aliases-chat, aliases-media);
+# without it the old per-URL key stands. A row's `data-ft` is searched with its text
+# (the backends table: facet names its signs do not show).
+_FILTER_JS = ("<script>(function(){var K0='flt:'+location.pathname+location.search;"
               "function el(){return document.getElementById('sf');}"
-              "function save(){var i=el();if(!i)return;try{sessionStorage.setItem(K,"
+              "function K(){var i=el(),f=i?i.getAttribute('data-fk'):'';"
+              "return f?'flt:'+f:K0;}"
+              "function save(){var i=el();if(!i)return;try{sessionStorage.setItem(K(),"
               "JSON.stringify({v:i.value}));}catch(e){}}"
               "window.sfRun=function(){var i=el();if(!i)return;"
               "var q=(i.value||'').toLowerCase();"
               "document.querySelectorAll('.filterable tr').forEach(function(r){"
               "if(r.getElementsByTagName('th').length)return;"
-              "r.style.display=r.textContent.toLowerCase().indexOf(q)>-1?'':'none';});save();};"
+              "var t=r.textContent+' '+(r.getAttribute('data-ft')||'');"
+              "r.style.display=t.toLowerCase().indexOf(q)>-1?'':'none';});save();};"
               "var i=el();if(i){var s=null;"
-              "try{s=JSON.parse(sessionStorage.getItem(K)||'null');}catch(e){}"
+              "try{s=JSON.parse(sessionStorage.getItem(K())||'null');}catch(e){}"
               "if(s&&s.v){i.value=s.v;window.sfRun();}}"
               "window.gwLiveHooks=window.gwLiveHooks||[];"
               "window.gwLiveHooks.push(function(){if(window.sfRun)window.sfRun();});"

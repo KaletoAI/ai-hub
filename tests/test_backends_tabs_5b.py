@@ -86,7 +86,7 @@ class HostStateTruthTable(unittest.TestCase):
     def test_symbol_carries_state_and_tooltip(self):
         html = admin._host_symbol("vm1", {"phase": "starting"})
         self.assertIn('data-state="warn"', html)
-        self.assertIn('class="fdot warn"', html)
+        self.assertIn('class="ffacet warn"', html)                     # the sign, filled warn
         self.assertIn('title="managed host vm1: starting"', html)
 
 
@@ -276,7 +276,7 @@ class ManagedTab(_Hosts):
         self.assertGreater(before.rfind("data-live-skip"), before.rfind("</div>"))
         self.assertIn('data-live="3"', html)                           # ready: live
         # the table's host symbol: green, its phase as tooltip
-        tr = re.search(rf'data-k="brow-{row}">.*?</tr>', html, re.S).group(0)
+        tr = re.search(rf'data-k="brow-{row}"[ >].*?</tr>', html, re.S).group(0)
         self.assertIn('data-state="ok"', tr)
         self.assertIn("managed host vm1: ready", tr)
 
@@ -285,7 +285,7 @@ class ManagedTab(_Hosts):
         for url in ("/ui/backends?mhost=vm1", "/ui/backends?new=1&type=comfyui&host=vm1"):
             html = self.page(url)
             self.assertIn('data-tab-init="managed"', html, url)
-            self.assertRegex(html, rf'<tr class="brow sel" data-k="brow-{row}">')
+            self.assertRegex(html, rf'<tr class="brow sel" data-k="brow-{row}"[ >]')
 
 
 class ManagedActions(_Hosts):
@@ -493,7 +493,7 @@ class OnlyTheScanPanelUnderTheTable(_Hosts):
         admin._volume_names = lambda: ["spare"]
         admin._volume_view = lambda n: {"name": n, "phase": "ready", "backends": []}
         html = self.page("/ui/backends")
-        head = html[:html.index('<table class="btable"')]
+        head = html[:html.index('<table class="btable ')]
         self.assertIn('data-k="mhost-unlinked-ghost"', head)
         self.assertIn('href="/ui/backends?mhost=ghost"', head)
         self.assertIn('data-k="vol-unused-spare"', head)

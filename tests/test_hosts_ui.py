@@ -2298,15 +2298,15 @@ class HostsPanel(_Base):
                               "host": "vm2"})
         self.views = {"vm2": _view(name="vm2"), "vm3": _view(name="vm3")}
         html = self.page()
-        table = re.search(r'<table class="btable".*?</table>', html, re.S).group(0)
+        table = re.search(r'<table class="btable .*?</table>', html, re.S).group(0)
         for n in ("vm2", "vm3"):
-            tr = re.search(rf'<tr class="brow[^"]*" data-k="brow-{n}">.*?</tr>', table, re.S)
+            tr = re.search(rf'<tr class="brow[^"]*" data-k="brow-{n}"[ >].*?</tr>', table, re.S)
             self.assertIsNotNone(tr, n)
             self.assertIn("managed", tr.group(0))
-        self.assertIn("OpenAI", re.search(r'data-k="brow-vm2">.*?</tr>', table, re.S).group(0))
-        self.assertIn("no facets", re.search(r'data-k="brow-vm3">.*?</tr>', table, re.S).group(0))
+        self.assertIn("OpenAI", re.search(r'data-k="brow-vm2"[ >].*?</tr>', table, re.S).group(0))
+        self.assertIn("no facets", re.search(r'data-k="brow-vm3"[ >].*?</tr>', table, re.S).group(0))
         # the host itself is a symbol before its facets; its card is the row's tab
-        self.assertIn("managed host vm2", re.search(r'data-k="brow-vm2">.*?</tr>', table,
+        self.assertIn("managed host vm2", re.search(r'data-k="brow-vm2"[ >].*?</tr>', table,
                                                     re.S).group(0))
         self.assertIn('data-btab="managed"', self.page({"b": "vm3"}))
 
@@ -2726,7 +2726,7 @@ class BackendPrefillFromHost(_Base):
         before = store.list_backends()
         html = self.page({"new": "1", "type": "comfyui", "host": "tc"})
         self.assertIn('data-tab-init="managed"', html)
-        self.assertRegex(html, r'<tr class="brow sel" data-k="brow-tc">')
+        self.assertRegex(html, r'<tr class="brow sel" data-k="brow-tc"[ >]')
         self.assertNotIn('action="/ui/backends/host-new"', html)
         self.assertEqual(store.list_backends(), before)
         self.assertIn('data-tab-init="managed"', self.page({"mhost": "tc"}))

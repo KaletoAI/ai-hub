@@ -137,15 +137,16 @@ class Table(_Console):
         store.set_backend_host_fields("box", {"label": "K12 box"})
         self.live["comfyui:box"] = {"draining": True}
         html = self.page("/ui/backends?b=box")
-        table = re.search(r'<table class="btable".*?</table>', html, re.S).group(0)
-        rows = re.findall(r'<tr class="(brow[^"]*)" data-k="brow-([^"]+)">(.*?)</tr>', table, re.S)
+        table = re.search(r'<table class="btable .*?</table>', html, re.S).group(0)
+        rows = re.findall(r'<tr class="(brow[^"]*)" data-k="brow-([^"]+)"[^>]*>(.*?)</tr>', table, re.S)
         self.assertEqual([(c, n) for c, n, _ in rows], [("brow sel", "box"), ("brow", "empty")])
         box = rows[0][2]
         self.assertIn("K12 box", box)
-        self.assertIn("192.168.8.40", box)
+        self.assertIn("192.168.8.40", box.replace("<wbr>", ""))   # breaks only after a dot
         self.assertIn('href="/ui/backends?b=box"', box)
-        self.assertRegex(box, r'data-state="warn"><span class="fdot warn">●</span>ComfyUI')
-        self.assertRegex(box, r'data-state="off"><span class="fdot off">●</span>OpenAI')
+        # each facet: its label on a sign filled in its state colour (one per type: no name)
+        self.assertRegex(box, r'<span class="ffacet warn" title="[^"]*" data-state="warn">ComfyUI</span>')
+        self.assertRegex(box, r'<span class="ffacet off" title="[^"]*" data-state="off">OpenAI</span>')
         self.assertIn("draining", box)                          # the tooltip says why
         self.assertIn("no facets", rows[1][2])
         for t in ("<button", "<form", "formaction", "data-post"):

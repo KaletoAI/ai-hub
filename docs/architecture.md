@@ -1721,6 +1721,19 @@ inline handlers never navigate), the chat editor carries that alias's live route
 redirect with their query intact (`mapping_legacy`: `/ui/mapping?…` → `/ui/aliases?…`;
 `/ui/routing?sub=chat|gen` → `?sub=chat|media`); the ACTION routes stay under
 `/ui/mapping/<action>` and redirect back to `/ui/aliases`. `test_aliases_tab.py`.
+Both lists are TABLES like the Backends one (`_mapping_list_chat`: alias | source badge |
+targets; `_mapping_list_media`: alias | task | backends | mapping/endpoint), sortable by
+their head, searched by the `#sf` input above them (`data-fk` `aliases-chat` /
+`aliases-media`), NO button or form in them — a row is selected by its `a.rowlink`
+(`?cedit=` / `?edit=`, the same URLs the old ✎ buttons had). Copy and Delete (the old ❐/✕)
+sit in the editor's form bar (`_media_alias_btns`, `_chat_delete_btn` — a config-only
+chat alias has none), still POST buttons through the page's action form, Delete
+confirmed. The media list's task groups are gone: its task cell carries the row's
+DEFAULT position as `data-sv` (task in `_TASK_OPTIONS` order, unknown tasks after,
+then alias), so a click on "task" gives back exactly that order. Long cells are cut
+with an ellipsis (full text in `title`); in a list column under 420 px (the media
+editor's three columns) the long columns (`.opt`) are hidden by a container query —
+still searched, they stay in the row's text. `test_console_tables.py`.
 The workflow editor (the media half of Aliases) owns a pasted
 ComfyUI API JSON and offers discovery-fed dropdowns.
 `admin._object_info` fetches loader classes plus every mapped AND pinned class;
@@ -1872,20 +1885,31 @@ never append a hint inside the control;
 colours come from the `:root` palette in `_CSS` (`var(--muted)` …), boxed pickers use
 `.box`; a sortable cell whose text is not the quantity carries `data-sv` (raw value),
 and `_SORT_JS`'s `num()` reads the console's units (`102 ms`, `1.2 s`, `5m`, `$`).
+`_FILTER_JS` keeps the typed `#sf` text per view in sessionStorage under
+`flt:`+path+query; a list whose query changes with every row click (Backends `?b=`,
+Aliases `?cedit=`/`?edit=`) names a stable key in the input's `data-fk` instead, or the
+search would come back empty after each click (`test_console_tables.py`).
 **Backends console (backends v2 phase 5a/5b).** Left: ONE table of backend ROWS
 (`_backends_table`: name + muted label | address | facets), rows keyed
 `data-k="brow-<row>"`, NO button or form in it — a row is selected by a plain GET link
 (`?b=<row>`) on the name that CSS stretches over the row (`a.rowlink::after`), the facet
 cell carrying the same link above the stretch so its tooltips stay reachable. Each
-facet is a coloured dot + short type label (`_facet_symbol`), its colour decided in ONE
+facet is a SIGN filled in its state colour carrying the short type label (+ the facet's
+name when the row has two facets of that type; `_facet_symbol`, class `ffacet <state>` =
+`data-state`), its colour decided in ONE
 place, `facet_state(summary)` → `ok`|`bad`|`off`|`warn` + reason: transitional states
 first (draining, a power action running/starting, off/hung/held by the power control,
 executor stuck, quarantined), then off = not enabled, bad = enabled but not healthy;
 the tooltip holds the reason + `_facet_facts` (the old list's sub-line). A managed
-host's row shows the HOST first (`_host_symbol`: ■ host), its colour from ONE pure
+host's row shows the HOST first (`_host_symbol`: a "host" sign), its colour from ONE pure
 rule, `host_state(view)`: failed or undriven (`host_error`) bad, any op in flight warn
 (a Start is still `off` until its create), off off, syncing/ready ok, every other
-phase warn; tooltip = the phase (+ op). Under the table ONLY the scan panel (phase 5b:
+phase warn; tooltip = the phase (+ op). The table is `sortable` (name | address — an
+IPv4 sorts numerically by `data-sv`, a host name by its text after every IP | facets —
+`data-sv` = the row's WORST state, bad, warn, ok, off, then no facets) and `filterable`
+by the `#sf` input above it (`data-fk="backends"`; the row's `data-ft` adds the facet
+names a sign does not show); `_FILTER_JS` comes with every render through `_page(…,
+scripts=)`, after `</main>` (a live page gains no script later). Under the table ONLY the scan panel (phase 5b:
 the Managed hosts and RunPod volumes sections are gone, and with them every card
 outside a backend); above it one line per managed host no row is linked to
 (`mhost-unlinked-<n>`) and per RunPod volume no backend uses (`vol-unused-<n>`) —
@@ -4531,6 +4555,13 @@ named, a sub-tab still listed but gone renders a blank page, and an overview tha
 longer the idle right column is simply never seen again. Pins the tab set, both legacy
 redirects with their query, actions redirecting to the new tab, the idle overviews with
 alias→editor links and the backend filter, and the chat editor's live routes).
+`test_console_tables.py` (the list tables of Backends and Aliases: the filter's stable
+`data-fk` key — without it the search empties on every row click — and the old per-URL
+key elsewhere; `_FILTER_JS` once, outside `<main>`, on every render; the facet sign's
+class = `data-state`, named when a type repeats; the `data-sv` orders — worst state
+first, IPv4 numeric, the media task cell = default position; no button/form in any of
+the tables; Copy/Delete in the editors' heads, POST + confirm, none for a config-only
+chat alias).
 `test_call_cost.py` (what a call COSTS with a prompt cache: the cache split was recorded
 but priced as fresh input, so an OpenRouter agent session whose context is ~95 % cache
 reads was booked at 5× its bill — measured 2026-09-23, 30 xiaomi/mimo-v2.6-flash calls:

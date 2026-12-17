@@ -20,6 +20,7 @@ Run: venv/bin/python -m unittest tests.test_composite_account -v
 """
 import asyncio
 import os
+import re
 import sys
 import tempfile
 import types
@@ -529,7 +530,7 @@ class Console(unittest.TestCase):
                 table = admin._backends_table(
                     [{"name": "acct", "facets": [fac]}],
                     {admin._bid(fac): self._live(kind, 4, 7)}, "")
-                self.assertEqual(table.count('class="ffacet"'), 1)            # ONE symbol
+                self.assertEqual(len(re.findall(r'class="ffacet (?:ok|bad|warn|off)"', table)), 1)  # ONE sign
                 self.assertIn("chat 4 models · media 7 models", table)
 
     def test_main_publishes_the_counts_of_the_live_snapshot(self):
