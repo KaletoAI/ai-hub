@@ -237,5 +237,22 @@ class MaskDispatch(unittest.TestCase):
             main._gen_pick, main.jobs.create = orig_pick, orig_create
 
 
+class ExifSize(unittest.TestCase):
+    """A portrait phone photo is stored landscape + EXIF orientation 6. Browsers and
+    ComfyUI's LoadImage show it upright; the mask must be scaled to THAT size, or it is
+    squashed and the edit lands in the wrong spot."""
+
+    def test_exif_orientation_size(self):
+        import io
+        import maskedit
+        from PIL import Image
+        im = Image.new("RGB", (40, 30), (9, 9, 9))
+        ex = Image.Exif()
+        ex[0x0112] = 6
+        b = io.BytesIO()
+        im.save(b, "JPEG", exif=ex.tobytes())
+        self.assertEqual(maskedit.image_size(b.getvalue()), (30, 40))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -58,10 +58,18 @@ def _change_map(img: Image.Image) -> Image.Image:
 
 
 def image_size(data: bytes) -> tuple:
-    """(w, h) of an image — the size a mask is scaled to. MaskError when unreadable."""
+    """(w, h) of an image AS SHOWN — the size a mask is scaled to. MaskError when
+    unreadable. An EXIF orientation 5–8 (a portrait phone photo stored landscape) swaps
+    w/h: browsers paint the mask on the upright picture and ComfyUI's LoadImage
+    transposes it too, so the stored size would squash the mask."""
     try:
         with Image.open(io.BytesIO(bytes(data or b""))) as im:
-            return im.size
+            w, h = im.size
+            try:
+                turned = im.getexif().get(0x0112) in (5, 6, 7, 8)
+            except Exception:                 # a broken EXIF block is no orientation
+                turned = False
+            return (h, w) if turned else (w, h)
     except (UnidentifiedImageError, OSError, ValueError) as e:
         raise MaskError(f"not a readable image ({e})") from None
 

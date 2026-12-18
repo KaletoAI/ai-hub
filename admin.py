@@ -9995,11 +9995,14 @@ function show(c,src,note){
  var im=c.querySelector('.pg-card-prev');
  if(src){im.src=src;im.hidden=false;}else{im.removeAttribute('src');im.hidden=true;}
  var s=c.querySelector('.pg-card-src');if(s)s.textContent=note||'';
+ var st=c.querySelector('.pg-card-st');
+ if(st)st.innerHTML=src?'<span class="badge ok">✓ will be sent</span>':'<span class="muted">empty</span>';
  c.dispatchEvent(new CustomEvent('pg-card-image',{bubbles:true}));
 }
 function clearFlag(c,on){var cl=c.querySelector('input[name^="clear__"]');if(cl)cl.disabled=!on;}
 document.addEventListener('change',function(e){
  var t=e.target,c=card(t);if(!c)return;
+ if(t.closest&&t.closest('.pg-mask-tools'))return;    /* a mask file is not the picture */
  if(t.type==='file'&&t.files&&t.files[0]){
   var f=t.files[0],r=new FileReader();
   r.onload=function(){show(c,r.result,'new upload · '+f.name);};r.readAsDataURL(f);clearFlag(c,false);
@@ -10250,8 +10253,7 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
             murl = (f"/ui/playground/kept/{_q(mp)}?v="
                     f"{hashlib.sha1(bytes(mk[1])).hexdigest()[:12]}")
         badge = ' <span class="badge ok">✓ mask</span>' if isinstance(mk, tuple) else ""
-        attrs = (f' data-mask-slot="{_esc(mp)}"' + (f' data-mask-src="{murl}"' if murl else "")
-                 + " data-live-skip")
+        attrs = f' data-mask-slot="{_esc(mp)}"' + (f' data-mask-src="{murl}"' if murl else "")
         b = 'type="button" class="btn secondary sm"'
         tools = (f'<div class="pg-mask-tools" hidden>'
                  f'<label class="muted">brush <input type="range" min="4" max="300" value="48" '
@@ -10287,8 +10289,12 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
         if param in mask_of:
             mbadge, mattrs, mtools, mcanvas, mhidden = mask_parts(mask_of[param])
             mbtn = '<button type="button" class="btn secondary sm" data-pg-mask>✏ Mask</button>'
-        return (f'<div class="pg-card" data-k="img-{_esc(param)}" data-slot="{_esc(param)}"{mattrs}>'
-                f'<div class="pg-card-h"><h3 class="pg-card-t">{_esc(label)}</h3>{status}{mbadge}</div>'
+        # data-live-skip on EVERY card: the 2 s tick would put `disabled` back on a
+        # Removed card's clear__ (its value equals its default, so dirty() misses it)
+        # and swap a fresh upload's preview for the kept picture.
+        return (f'<div class="pg-card" data-k="img-{_esc(param)}" data-slot="{_esc(param)}"{mattrs} data-live-skip>'
+                f'<div class="pg-card-h"><h3 class="pg-card-t">{_esc(label)}</h3>'
+                f'<span class="pg-card-st">{status}</span>{mbadge}</div>'
                 f'<div class="pg-card-prevbox">{prev}{mcanvas}</div>'
                 '<div class="pg-card-acts">'
                 f'<label class="btn secondary sm pg-up">Upload<input type="file" '
@@ -12310,7 +12316,9 @@ async def pg_continue(job_id: str, n: int, request: Request):
     stash = _pg_images.setdefault(_session_user(request) or "default", {})
     stash.pop("@mask", None)
     stash["@source"] = ("result.png", data)
-    for mp, sp in _pg_mask_pairs((store.get(job.get("alias", "")) or [None])[0]).items():
+    # _media_candidate, not store.get: a catalog model (most mask-capable cloud models)
+    # is not in the store, and its kept mask would stay for the new picture.
+    for mp, sp in _pg_mask_pairs(_media_candidate(job.get("alias", ""))).items():
         stash.pop(mp, None)
         stash[sp] = ("result.png", data)
     return RedirectResponse(f"/ui/playground?{urlencode(q)}", status_code=303)

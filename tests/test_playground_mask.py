@@ -245,5 +245,35 @@ class ContinueEditing(_GenerateHarness):
         self.assertNotIn("/ui/playground/continue/", html)
 
 
+class ReviewFixes(_GenerateHarness):
+    """Final-review findings: each a silent wrong mask or an undone click."""
+
+    def test_continue_catalog_model_drops_mask(self):
+        from tests.test_playground_files import Blob
+        from tests.test_mask_edit import _wiro_cand
+        g2 = _wiro_cand("openai/gpt-image-2")
+        res = _png_bytes(8, 8, (40, 50, 60))
+        jid = jobs.create("img2img", "wiro/openai/gpt-image-2", "acc")
+        jobs.complete(jid, [Blob(res, "image/png", "image")], {"inputs": {"prompt": "x"}})
+        admin._pg_images["default"] = {"input_image": ("s.png", _png_bytes()),
+                                       "input_image_mask": ("m.png", _png_bytes()),
+                                       "@mask": ("m.png", _png_bytes())}
+        real = admin._generation_candidate
+        admin._generation_candidate = lambda m: g2 if m == "wiro/openai/gpt-image-2" else None
+        self.addCleanup(lambda: setattr(admin, "_generation_candidate", real))
+        asyncio.run(admin.pg_continue(jid, 0, FakeGenRequest([])))
+        st = admin._pg_images["default"]
+        self.assertNotIn("input_image_mask", st)
+        self.assertEqual(st["input_image"][1], res)
+
+    def test_every_card_live_skip(self):
+        html = _form(_img_alias("image1")[0])
+        self.assertRegex(html, r'<div class="pg-card"[^>]*data-slot="image1"[^>]*data-live-skip')
+
+    def test_card_status_is_scriptable(self):
+        html = _form(_img_alias("image1")[0])
+        self.assertIn('<span class="pg-card-st"', html)
+
+
 if __name__ == "__main__":
     unittest.main()
