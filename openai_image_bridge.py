@@ -90,10 +90,15 @@ def images_response(view: dict, response_format: str) -> dict:
     """Native job view -> OpenAI images response {created, data:[{url|b64_json}]}.
     Each entry also carries `mime` so a client can tell a video/audio artifact from
     an image (video aliases are better consumed via the native /v1/generations,
-    which returns per-result kind+mime). Blocking in b64 mode (file reads) — call
-    via asyncio.to_thread."""
+    which returns per-result kind+mime). Text/JSON side results (e.g. the prompt a
+    magic-prompt node actually used, a .txt next to the image) stay out of `data`:
+    OpenAI image clients decode every entry as media. The native job view keeps them.
+    Blocking in b64 mode (file reads) — call via asyncio.to_thread."""
     data = []
     for r in view.get("results", []):
+        mime = (r.get("mime") or "").lower()
+        if mime.startswith("text/") or mime == "application/json":
+            continue
         entry = {"mime": r.get("mime")}
         if response_format == "b64_json":
             rp = jobs.result_path(view["job_id"], r["n"])
