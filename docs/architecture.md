@@ -74,6 +74,12 @@ empty → `clear__<slot>`. The card is `data-live-skip`: the 2 s live tick would
 otherwise replace a half-painted canvas. `generate()` refuses a `maskdata` that is
 not a readable PNG (400, no job) and stashes source and mask also under `@source` /
 `@mask` — role keys that never go out as images (`_pg_slot_sources` skips `@` keys).
+On a model switch `_pg_slot_sources(stash, slots, pairs)` puts `@source`/`@mask` into
+the new model's source and mask slots FIRST, whatever they are named, and never lets
+the mask's bytes fill any other slot (name or order rule) — a mask in a reference slot
+is sent as a black/white picture and the job "succeeds". `edit=1` narrows the model
+list to `_pg_edit_rows` (non-empty `mask_slots`); beside Generate the selected
+model's price, or "price unknown" for a cloud model without one.
 `tests/test_playground_mask.py`.
 
 ### `adapters.py`

@@ -389,6 +389,7 @@ input:focus,select:focus,textarea:focus{border-color:var(--accent)}
 .pg-up input{display:none}
 .pg-card .pg-hist-thumb{display:none!important}
 .pg-card-src{font-size:12px;margin-top:4px;overflow-wrap:anywhere}
+.pg-price{font-size:13px;color:var(--warn);white-space:nowrap}.pg-price.muted{color:var(--muted)}
 .pg-mask-cv{position:absolute;left:0;top:0;width:100%;height:100%;opacity:.45;cursor:crosshair;touch-action:none;border-radius:6px}
 .pg-mask-cv[hidden],.pg-mask-tools[hidden]{display:none}
 .pg-mask-tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
@@ -9615,7 +9616,7 @@ def _pg_mask_pairs(cand: Optional[dict]) -> dict:
     return {pub2p.get(ms, ms): pub2p.get(src, src) for ms, src in slots.items()}
 
 
-def _pg_slot_sources(stash: dict, slots) -> dict:
+def _pg_slot_sources(stash: dict, slots, pairs: Optional[dict] = None) -> dict:
     """{image slot of the alias: stash key that fills it} — the ONE rule the form's
     "✓ kept" row and generate() share, so what is shown is what is sent.
 
@@ -9623,14 +9624,48 @@ def _pg_slot_sources(stash: dict, slots) -> dict:
     name do the kept images fill its slots in stash order (Send to Playground puts a
     job's inputs there in their order): a Multiview job's `input_image_front` then lands
     in Trellis-Low's `input_image`. A single name match turns that off, so a kept image
-    never slides into a slot it was not meant for next to a real match."""
+    never slides into a slot it was not meant for next to a real match.
+
+    `pairs` ({mask slot: source slot}, _pg_mask_pairs) go FIRST: the last mask edit's
+    `@source`/`@mask` fill the model's source and mask slots whatever they are named
+    (an inpaint alias' `image`/`mask` → wiro's `input_image`/`input_image_mask`). A
+    mask slot is filled by name or `@mask` only, and the mask's bytes never fill
+    any other slot — a mask in a reference slot goes out as a black/white picture."""
     slots = list(slots or [])
-    named = {s: s for s in slots if s in stash}
-    if named or not slots:
-        return named
+    pairs = {m: s for m, s in (pairs or {}).items() if m in slots}
+    mask_bytes = stash.get("@mask", (None, None))[1] if isinstance(stash.get("@mask"), tuple) else None
+    out = {}
+    for m, s in pairs.items():
+        if "@mask" in stash:
+            out[m] = "@mask"
+        if s in slots and "@source" in stash:
+            out[s] = "@source"
+    for sl in slots:
+        if sl not in out and sl in stash and (sl in pairs or stash[sl][1] != mask_bytes):
+            out[sl] = sl
+    if out or not slots:
+        return out
     spare = [k for k, v in stash.items()
-             if not k.startswith("@") and isinstance(v, tuple) and _pg_is_image(v[1])]
-    return dict(zip(slots, spare))
+             if not k.startswith("@") and isinstance(v, tuple) and _pg_is_image(v[1])
+             and v[1] != mask_bytes]
+    return dict(zip([sl for sl in slots if sl not in pairs], spare))
+
+
+def _pg_edit_rows(rows: list) -> list:
+    """The Media Playground's edit mode (`edit=1`): only models that take a mask —
+    an alias with a mask role, a catalog model whose convention is known
+    (adapters.mask_slots)."""
+    out = []
+    for row in rows:
+        cand = row.get("candidate") if isinstance(row, dict) else None
+        if cand is None:
+            cand = (store.get(row["id"]) or [None])[0]
+        try:
+            if cand and adapters.mask_slots(cand):
+                out.append(row)
+        except Exception:                 # a broken alias is just not an edit model
+            continue
+    return out
 
 # Mesh uploads the file picker offers, and what a stashed extension means on the
 # wire. Deliberately NOT adapters._mime_and_kind: that maps .fbx/.ply to
@@ -10294,7 +10329,8 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
     mapping = (cand.get("mapping") if cand else {}) or {}
     wf = (cand.get("workflow_json") if cand else {}) or {}
     imgset = set(adapters.image_params(wf, mapping))
-    img_src = _pg_slot_sources(kept or {}, [p for p in mapping if p in imgset])
+    img_src = _pg_slot_sources(kept or {}, [p for p in mapping if p in imgset],
+                               _pg_mask_pairs(cand))
     defaults = _alias_defaults(cand) if cand else {}
     rows = ""
     # A cloud alias (Meshy, Tripo) has no workflow to read fields off — its public fields
@@ -10302,7 +10338,7 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
     # rendered from adapters.public_fields and the workflow-driven loop below is skipped.
     if cand and adapters.cloud_kind(cand):
         params, images, mfiles = adapters.public_fields(cand)
-        img_src = _pg_slot_sources(kept or {}, [i["name"] for i in images])
+        img_src = _pg_slot_sources(kept or {}, [i["name"] for i in images], _pg_mask_pairs(cand))
         for x in mfiles:
             # Same row as a ComfyUI mesh param (upload or an earlier job's artifact) —
             # WITHOUT the "path on the backend" field: Meshy/Tripo read the bytes out of
@@ -10405,6 +10441,7 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
     pg_switch_js = ("<script>function pgSwitch(sel){var f=sel.form,"
                     "q='sub=media&type='+encodeURIComponent(f.elements.type.value);"
                     "if(f.elements.provider)q+='&provider='+encodeURIComponent(f.elements.provider.value);"
+                    "if(f.elements.edit&&f.elements.edit.checked)q+='&edit=1';"
                     "if(sel.name!=='type')q+='&model='+encodeURIComponent(f.elements.model.value);"
                     "f.querySelectorAll('[name^=\"p__\"]').forEach(function(el){"
                     "if(el.value!=='')q+='&'+encodeURIComponent(el.name)+'='+encodeURIComponent(el.value);});"
@@ -10423,6 +10460,14 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
         "<select ", '<select onchange="pgSwitch(this)" ', 1)
     sel_row = next((r for r in aliases if isinstance(r, dict) and r.get("id") == vals.get("model")), None)
     sel_price = _media_price_long((sel_row or {}).get("price")) if sel_row else ""
+    # The price beside Generate: what one click costs. A cloud model without a known
+    # price says so — silence would read as "free".
+    if sel_row and sel_row.get("price_label"):
+        price_chip = f'<span class="pg-price">{_esc(sel_row["price_label"])}</span>'
+    elif cand and adapters.cloud_kind(cand):
+        price_chip = '<span class="pg-price muted">price unknown</span>'
+    else:
+        price_chip = ""
     guide_text, tmpl_text = _playground_guide(str(vals.get("model") or ""), cand)
     guide_html = _guide_block(guide_text, tmpl_text, _media_prompt_target(cand))
     # Provider filter: only when there is a choice (two or more backends offer models).
@@ -10433,10 +10478,13 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
         provider_field = _field("provider", _select("provider", popts, vals.get("provider", "")).replace(
             "<select ", '<select onchange="pgSwitch(this)" ', 1), short=True)
     return ('<form action="/ui/playground/generate" method="post" enctype="multipart/form-data">'
-            f'<div class="formbar"><h2>Media Playground</h2>{generate}</div>'
+            f'<div class="formbar"><h2>Media Playground</h2>{price_chip}{generate}</div>'
             + _field("model type", category, short=True)
             + provider_field
             + _field("model", alias_select)
+            + _field("", '<label class="ckbox"><input type="checkbox" name="edit" value="1"'
+                         + (" checked" if vals.get("edit") == "1" else "")
+                         + ' onchange="pgSwitch(this)">only models that edit with a mask</label>')
             + (f"<p class='hint' id='pgprice'>{_esc(sel_price)}</p>" if sel_price else "")
             + (_BILLING_LEGEND if any(
                 row.get("billing_marker") or row.get("billing") is not None
@@ -10606,13 +10654,17 @@ async def playground_page(request: Request):
     live = bool(job and job.get("status") in ("queued", "running"))   # a 2 s live tick
     _pg_live.set(live)
     all_rows = _pg_model_rows(kind, live)
+    edit_mode = "1" if qp.get("edit") == "1" else ""
+    if edit_mode:
+        all_rows = _pg_edit_rows(all_rows)
     aliases, provider = _media_by_provider(all_rows, qp.get("provider", ""))
     selected = qp.get("model", "")
     model = selected if any(row["id"] == selected for row in aliases) else (aliases[0]["id"] if aliases else "")
     cand = _media_candidate(model, aliases) if model else None
     # values per request param, keyed by param name; query (p__<param>) overrides the
     # alias's workflow default. Params are dynamic — whatever Mapping configured.
-    vals = {"model": model, "backend": qp.get("backend", ""), "type": kind, "provider": provider}
+    vals = {"model": model, "backend": qp.get("backend", ""), "type": kind, "provider": provider,
+            "edit": edit_mode}
     defaults = _alias_defaults(cand) if cand else {}
     # the alias's public param names: a mapping for a ComfyUI alias, the fixed label
     # table for a cloud one (Meshy, Tripo) — without this a p__<field> from the URL
@@ -10730,7 +10782,7 @@ async def generate(request: Request):
     # that slot's own entry now — or, with "clear" ticked, the kept image is dropped, so
     # the next render does not carry it into the slot again.
     if cand is not None:
-        for p, src in _pg_slot_sources(stash, slot_order).items():
+        for p, src in _pg_slot_sources(stash, slot_order, _pg_mask_pairs(cand)).items():
             if src == p:
                 continue
             if f.get(f"clear__{p}") is not None:
@@ -10823,6 +10875,7 @@ async def generate(request: Request):
         return _err(str(e.detail), e.status_code)
     # Redirect to the GET view (form re-populated + live-updating) — instant feedback.
     q = urlencode({"sub": "media", "type": kind, "provider": str(f.get("provider", "") or ""),
+                   **({"edit": "1"} if f.get("edit") == "1" else {}),
                    "model": model, "backend": force_bk, "job": view.get("job_id", ""),
                    **{f"p__{p}": v for p, v in submitted.items() if v}})
     return RedirectResponse(f"/ui/playground?{q}", status_code=303)

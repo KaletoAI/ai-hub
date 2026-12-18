@@ -134,5 +134,63 @@ class MaskBrush(_GenerateHarness):
         self.assertIn('name="clear__mask"', src)
 
 
+class EditMode(_GenerateHarness):
+    """Edit mode: the model list narrowed to mask-capable models; a model switch puts
+    source and mask by ROLE (a mask in a reference slot is sent as a picture); the
+    price beside Generate."""
+
+    def setUp(self):
+        super().setUp()
+        import store
+        store.upsert("inpaint", _mask_alias())
+        from tests.test_mask_edit import _wiro_cand
+        self.g2 = _wiro_cand("openai/gpt-image-2")
+        self.flare = _wiro_cand("openai/gpt-image-2-6-flare")
+
+    def test_edit_filter(self):
+        rows = [{"id": "inpaint", "name": "inpaint", "group": "Aliases"},
+                {"id": "wiro/g2", "name": "g2", "candidate": self.g2, "group": "wiro"},
+                {"id": "wiro/flare", "name": "flare", "candidate": self.flare, "group": "wiro"},
+                {"id": "pair", "name": "pair", "group": "Aliases"}]
+        import store
+        store.upsert("pair", _img_alias("image1", "image2"))
+        self.assertEqual([r["id"] for r in admin._pg_edit_rows(rows)], ["inpaint", "wiro/g2"])
+
+    def test_edit_checkbox_rendered(self):
+        import store
+        html = _form(store.get("inpaint")[0], vals={"model": "inpaint", "edit": "1"})
+        self.assertRegex(html, r'<input type="checkbox" name="edit" value="1" checked')
+        self.assertIn("f.elements.edit", html)
+
+    def test_role_carry_local_to_cloud(self):
+        src, msk = ("s.png", _png_bytes(8, 8, (1, 2, 3))), ("mask.png", _png_bytes())
+        stash = {"image": src, "mask": msk, "@source": src, "@mask": msk}
+        pairs = admin._pg_mask_pairs(self.g2)
+        got = admin._pg_slot_sources(stash, ["input_image", "input_image_mask"], pairs)
+        self.assertEqual(got, {"input_image": "@source", "input_image_mask": "@mask"})
+
+    def test_mask_never_in_reference(self):
+        msk = ("mask.png", _png_bytes())
+        cand = _mask_alias()[0]
+        pairs = admin._pg_mask_pairs(cand)
+        got = admin._pg_slot_sources({"input_image_mask": msk, "@mask": msk},
+                                     ["image", "image_2", "mask"], pairs)
+        self.assertNotIn("image", got)
+        self.assertNotIn("image_2", got)
+        self.assertEqual(got.get("mask"), "@mask")
+
+    def test_price_shown(self):
+        rows = [{"id": "wiro/g2", "name": "g2", "candidate": self.g2, "group": "wiro",
+                 "price": {"usd": 0.006}, "price_label": "from $0.006"}]
+        html = _form(self.g2, vals={"model": "wiro/g2"}, aliases=rows)
+        self.assertIn('<span class="pg-price">from $0.006</span>', html)
+        rows[0].pop("price_label"); rows[0]["price"] = None
+        html = _form(self.g2, vals={"model": "wiro/g2"}, aliases=rows)
+        self.assertIn('<span class="pg-price muted">price unknown</span>', html)
+        import store
+        html = _form(store.get("inpaint")[0], vals={"model": "inpaint"})
+        self.assertNotIn('class="pg-price', html)
+
+
 if __name__ == "__main__":
     unittest.main()
