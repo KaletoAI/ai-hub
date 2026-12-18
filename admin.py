@@ -8436,6 +8436,7 @@ def _req_fields_rows(alias: str, wf: dict, mapping: dict, oi: dict) -> str:
                         'node\'s same-typed input) when this slot gets no image. For nodes the '
                         'dead-branch cascade cannot take because their image socket is optional, '
                         'but which do nothing useful without it. Comma separated.">')
+            cur_cell += _mask_role_cells(p, m, wf, mapping)
         elif isinstance(cur, list):
             cur_cell = "(linked)"                        # wired to another node — not editable
         elif node and fld and node in wf:
@@ -8483,6 +8484,28 @@ def _req_fields_rows(alias: str, wf: dict, mapping: dict, oi: dict) -> str:
                  f"<td class='acts'>{actions}</td></tr>")
     return rows or ("<tr><td colspan=6 class='muted'>none yet — promote a field "
                     "from Available fields below (→)</td></tr>")
+
+
+def _mask_role_cells(p: str, m: dict, wf: dict, mapping: dict) -> str:
+    """Image-row role: a plain image, or the MASK of another image slot (white = change).
+    The playground's brush and the schema's `role: mask` follow this; a LoadImageMask
+    loader is never a mask by itself (adapters._comfy_mask_target)."""
+    is_mask = (m or {}).get("role") == "mask"
+    role = ('<select name="role__' + _esc(p) + '" style="width:auto" title="image = an input '
+            'picture · mask = the mask of another image slot (white = change, black = keep); '
+            'the Playground then offers a brush on that image">'
+            + "".join(f'<option value="{v}"{" selected" if (v == "mask") == is_mask else ""}>{l}</option>'
+                      for v, l in (("image", "image"), ("mask", "mask for →")))
+            + "</select>")
+    others = [q for q, qm in mapping.items()
+              if q != p and adapters.is_image_field(wf, (qm or {}).get("node"))]
+    cur = (m or {}).get("mask_for") or ""
+    tgt = ('<select name="maskfor__' + _esc(p) + '" style="width:auto">'
+           + '<option value="">—</option>'
+           + "".join(f'<option value="{_esc(q)}"{" selected" if q == cur else ""}>'
+                     f'{_esc((mapping[q] or {}).get("label") or q)}</option>' for q in others)
+           + "</select>")
+    return f' <span style="white-space:nowrap">{role} {tgt}</span>'
 
 
 def _pin_tab_rows(alias: str, c: dict, is_primary: bool, fixed: list, wf: dict, oi_bn: dict) -> str:
@@ -9293,7 +9316,17 @@ def _apply_update_form(cands: list, f: dict) -> str:
                     entry["required"] = True
                 if f.get(f"random__{p}"):             # 🎲: drawn unless the request sends it
                     entry["random"] = True
+                # mask role (absent = a plain image); the target must be ANOTHER posted
+                # param — checked again below once the whole mapping is known
+                if (f.get(f"role__{p}", "") or "").strip() == "mask":
+                    tgt = (f.get(f"maskfor__{p}", "") or "").strip()
+                    if tgt and tgt != p:
+                        entry["role"], entry["mask_for"] = "mask", tgt
                 mapping[p] = entry
+    for p, entry in mapping.items():                  # a mask of a slot that is not posted
+        if entry.get("role") == "mask" and entry.get("mask_for") not in mapping:
+            entry.pop("role", None)
+            entry.pop("mask_for", None)
     # Editable workflow defaults (the "=" column): default__<param> writes the
     # value a request-without-this-field runs with into the workflow JSON at the
     # mapped node/field — on EVERY candidate (the workflow is backend-independent,

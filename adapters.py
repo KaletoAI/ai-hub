@@ -45,6 +45,7 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 
+import maskedit
 import model_kinds
 import scheduler
 from fastapi import HTTPException, Request
@@ -2955,7 +2956,8 @@ def public_fields(cand: dict, field_specs: Optional[dict] = None,
     same input."""
     k = cloud_kind(cand)
     if k:
-        return cloud_module(k).public_fields(cand)
+        params, images, files = cloud_module(k).public_fields(cand)
+        return params, _cloud_mask_roles(k, cand, images), files
     wf = cand_workflow(cand) or {}
     mapping = cand.get("mapping") or {}
     files = []
@@ -2975,7 +2977,11 @@ def public_fields(cand: dict, field_specs: Optional[dict] = None,
         node, fld = m.get("node"), m.get("field")
         if is_image_field(wf, node):
             mode = slot_empty_mode(m)
-            images.append({"name": name, "on_empty": mode, "required": mode == "required"})
+            img = {"name": name, "on_empty": mode, "required": mode == "required"}
+            src = _comfy_mask_target(wf, mapping, p, m)
+            if src is not None:
+                img.update(role="mask", mask_for=src)
+            images.append(img)
             continue
         cur = (wf.get(node, {}).get("inputs") or {}).get(fld)
         if isinstance(cur, list):                # linked to another node — no scalar default
@@ -3016,6 +3022,40 @@ def public_fields(cand: dict, field_specs: Optional[dict] = None,
                     entry[bk] = bv
         params.append(entry)
     return params, images, files
+
+
+def _comfy_mask_target(wf: dict, mapping: dict, p: str, m: dict) -> Optional[str]:
+    """The PUBLIC name of the image slot a ComfyUI mask slot belongs to, None when `p`
+    is no mask. Only an explicit `role: "mask"` counts — never a `LoadImageMask`
+    loader by itself: its default channel is alpha, and an opaque black/white PNG
+    then reads as an EMPTY mask (the edit silently changes nothing)."""
+    if (m or {}).get("role") != "mask":
+        return None
+    tgt = (m or {}).get("mask_for")
+    tm = mapping.get(tgt) if isinstance(tgt, str) and tgt != p else None
+    if not isinstance(tm, dict) or not is_image_field(wf, tm.get("node")):
+        return None
+    return (tm.get("label") or "").strip() or tgt
+
+
+def _cloud_mask_roles(kind: str, cand: dict, images: list) -> list:
+    """A cloud catalog's mask slot gets `role: mask` ONLY when the model's mask
+    convention is known (maskedit.MASK_CONVENTIONS) and its source slot exists — an
+    unknown convention is not offered as mask-capable (see maskedit)."""
+    if not maskedit.convention(kind, str(cand.get("model") or "")):
+        return images
+    names = {i.get("name") for i in images}
+    if maskedit.MASK_SOURCE_SLOT not in names:
+        return images
+    return [dict(i, role="mask", mask_for=maskedit.MASK_SOURCE_SLOT)
+            if i.get("name") in maskedit.MASK_SLOT_NAMES else i for i in images]
+
+
+def mask_slots(cand: dict) -> dict:
+    """{mask slot: the image slot it belongs to}, PUBLIC names — read off
+    public_fields, the one seam the schema, the playground and the dispatch share."""
+    _, images, _ = public_fields(cand)
+    return {i["name"]: i["mask_for"] for i in images if i.get("role") == "mask" and i.get("mask_for")}
 
 
 def _infer_language_format(choices: list, default: Any, param_name: str) -> str:

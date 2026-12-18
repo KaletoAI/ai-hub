@@ -39,6 +39,26 @@ while a discovery poll is in flight: `refresh_backend` hands what the poll wrote
 the replaced instance to the current one (`adopt_discovery`, same URL/account rules)
 and continues on the current one.
 
+### Mask edits (`maskedit.py`, `adapters.mask_slots`)
+
+One public mask contract for every client and model: a PNG, **white = change, black =
+keep**. A slot is a mask only by an explicit role — ComfyUI mapping `role: "mask"` +
+`mask_for` (`adapters._comfy_mask_target`), a cloud catalog slot named
+`input_image_mask`/`mask_image` only when `maskedit.MASK_CONVENTIONS` has the model
+(`adapters._cloud_mask_roles`). `adapters.mask_slots` reads the roles off
+`public_fields`, so schema, playground and dispatch share one answer. WHY explicit:
+a `LoadImageMask` loader defaults to the alpha channel, so an opaque black/white PNG
+is an EMPTY mask — the job succeeds and changes nothing; and a cloud model's convention
+is not in its slot name: measured 2026-12-18 with the mask on an untypical spot (a
+cactus on the floor), Ideogram 4.6 advanced, nano-banana-3-advanced, pruna
+p-image-2-advanced and moss-anypaint read white = change, gpt-image-2 needs alpha
+(transparent = change) and returned a black frame for an opaque mask. A model with a
+mask slot but no table entry is offered as a plain image slot, never guessed. Local
+inpaint workflows read the mask via `LoadImage` + `ImageToMask(red)` and edit a
+crop around it (`Bounded Image Crop with Mask` → `SetLatentNoiseMask` → `Bounded
+Image Blend with Mask`): the plain latent mask let Ideogram draw objects bigger than
+the mask and cut them at its edge. `tests/test_mask_edit.py`.
+
 ### `adapters.py`
 
 The pluggable per-backend protocol seam. `BackendAdapter`

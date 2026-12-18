@@ -1869,6 +1869,17 @@ Key mapping concepts:
   still drawn fresh — requests cannot override it). In the Media Playground a
   drawn field (🎲 or the seed) starts blank with a `🎲 random` placeholder instead
   of the workflow's value: blank is drawn per job, a typed value is sent as is.
+- **Mask slots.** An image slot can instead be the **mask** of another image slot
+  (Aliases editor: `mask for →` next to the slot; stored as `role: "mask"`,
+  `mask_for: "<param>"`). The hub's mask contract is the same for every model: a PNG,
+  **white = change, black = keep** — the hub scales it to the source image and converts
+  it to the target's own convention. `GET /v1/generations/<alias>/schema` marks such a
+  slot with `"role": "mask", "mask_for": "<source slot>"`; the Media Playground then
+  offers a brush on the source image. A `LoadImageMask` loader is never a mask by itself
+  (its default channel is alpha — an opaque black/white PNG reads as an empty mask);
+  inpaint workflows read the mask via `LoadImage` + `ImageToMask(red)`. Cloud catalog
+  models (`input_image_mask` / `mask_image`) carry the role only where their
+  convention is verified (`maskedit.MASK_CONVENTIONS`); others stay plain image slots.
 - **Image input slots** (a `LoadImage` / `LoadImageMask` node) become file-upload
   request fields. The Aliases media editor picks one of three behaviours per slot for a
   request that sends no image:

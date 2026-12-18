@@ -64,5 +64,100 @@ class Conventions(unittest.TestCase):
         self.assertIsNone(maskedit.convention("lulabs", "qwen-image-edit"))
 
 
+def _comfy_cand(mask_entry):
+    wf = {"21": {"class_type": "LoadImage", "inputs": {"image": ""}},
+          "70": {"class_type": "LoadImage", "inputs": {"image": ""}},
+          "71": {"class_type": "LoadImageMask", "inputs": {"image": "", "channel": "alpha"}},
+          "5": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": ""}}}
+    mapping = {"prompt": {"node": "5", "field": "value"},
+               "image": {"node": "21", "field": "image", "label": "reference image 1"},
+               "mask": mask_entry}
+    return {"backend": "rtx", "workflow_json": wf, "mapping": mapping}
+
+
+def _wiro_cand(model):
+    import wiro
+    items = [{"id": "inputImage", "type": "combinefileinput"},
+             {"id": "inputImageMask", "type": "combinefileinput"},
+             {"id": "prompt", "type": "textarea", "required": True}]
+    meta = {"name": model, "parameters": [{"title": "", "items": items}], "dynamicprice": None}
+    return wiro.candidate_for("acc", model, "image", meta)
+
+
+class MaskRoleSchema(unittest.TestCase):
+    """The schema's `role: mask` is what the playground and API clients bind a mask to.
+    A role on the wrong slot (or a guessed one) sends the mask where an image belongs."""
+
+    def test_comfy_mask_role(self):
+        import adapters
+        cand = _comfy_cand({"node": "70", "field": "image", "role": "mask", "mask_for": "image"})
+        _, images, _ = adapters.public_fields(cand)
+        m = next(i for i in images if i["name"] == "mask")
+        self.assertEqual(m["role"], "mask")
+        self.assertEqual(m["mask_for"], "reference image 1")
+        self.assertEqual(adapters.mask_slots(cand), {"mask": "reference image 1"})
+
+    def test_loadimagemask_not_auto(self):
+        import adapters
+        cand = _comfy_cand({"node": "71", "field": "image"})
+        _, images, _ = adapters.public_fields(cand)
+        self.assertNotIn("role", next(i for i in images if i["name"] == "mask"))
+        self.assertEqual(adapters.mask_slots(cand), {})
+
+    def test_mask_for_missing_target_ignored(self):
+        import adapters
+        cand = _comfy_cand({"node": "70", "field": "image", "role": "mask", "mask_for": "nope"})
+        self.assertEqual(adapters.mask_slots(cand), {})
+
+    def test_wiro_known_mask(self):
+        import adapters
+        cand = _wiro_cand("openai/gpt-image-2")
+        _, images, _ = adapters.public_fields(cand)
+        names = {i["name"]: i for i in images}
+        self.assertIn("input_image_mask", names, names)
+        self.assertEqual(names["input_image_mask"].get("role"), "mask")
+        self.assertEqual(names["input_image_mask"].get("mask_for"), "input_image")
+
+    def test_wiro_unknown_mask(self):
+        import adapters
+        cand = _wiro_cand("openai/gpt-image-2-6-flare")
+        _, images, _ = adapters.public_fields(cand)
+        self.assertNotIn("role", next(i for i in images if i["name"] == "input_image_mask"))
+        self.assertEqual(adapters.mask_slots(cand), {})
+
+
+class MaskRoleEditor(unittest.TestCase):
+    """The alias editor writes the role; a Save without the role field clears it
+    (a form field not posted reads as CLEARED)."""
+
+    def _save(self, extra):
+        import admin
+        cands = [_comfy_cand({"node": "70", "field": "image"})]
+        f = {"node__image": "21", "field__image": "image", "label__image": "reference image 1",
+             "node__mask": "70", "field__mask": "image", **extra}
+        admin._apply_update_form(cands, f)
+        return cands[0]["mapping"]["mask"]
+
+    def test_editor_saves_role(self):
+        m = self._save({"role__mask": "mask", "maskfor__mask": "image"})
+        self.assertEqual((m.get("role"), m.get("mask_for")), ("mask", "image"))
+
+    def test_editor_clears_role(self):
+        m = self._save({})
+        self.assertNotIn("role", m)
+        self.assertNotIn("mask_for", m)
+
+    def test_editor_refuses_bad_target(self):
+        m = self._save({"role__mask": "mask", "maskfor__mask": "mask"})
+        self.assertNotIn("role", m)
+
+    def test_editor_renders_role_select(self):
+        import admin
+        c = _comfy_cand({"node": "70", "field": "image", "role": "mask", "mask_for": "image"})
+        html = admin._req_fields_rows("a", c["workflow_json"], c["mapping"], {})
+        self.assertIn('name="role__mask"', html)
+        self.assertIn('name="maskfor__mask"', html)
+
+
 if __name__ == "__main__":
     unittest.main()
