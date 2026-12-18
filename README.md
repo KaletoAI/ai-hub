@@ -2911,6 +2911,16 @@ A **provider** select above it (shown when two or more backends offer models of 
 chosen type) narrows the list to one backend — its catalog models plus every alias that
 can run there; the choice survives Generate.
 
+**Image edits with a mask:** every image slot is a card showing the picture that will
+be sent (a new upload or job pick shows at once; **✕ Remove** empties it). On a model
+with a mask slot the source card has **✏ Mask**: paint the area to change in red (brush
+size, Paint/Erase, Clear, Invert, or upload a mask PNG), write the prompt, Generate.
+**only models that edit with a mask** narrows the model list to local inpaint aliases and
+the cloud models whose mask convention is verified; the price of one run shows beside
+Generate ("price unknown" for a cloud model without one). Switching models carries source
+and mask by role. Under an image result, **↻ Continue editing** makes it the next source
+(the old mask is dropped) — edit, repaint, generate again.
+
 **Animated GLB previews** in Media Playground and Media Job detail play the file's
 own animation, with a play/pause checkbox and clip selection when the file contains
 multiple animations. The camera stays still while motion plays; you can orbit it

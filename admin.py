@@ -1161,6 +1161,7 @@ _POST_ACTIONS = frozenset((
     "/ui/reasoning/toggle", "/ui/reasoning/delete",
     "/ui/playground/voice-ship", "/ui/playground/voice-del",
     "/ui/job/{job_id}/cancel", "/ui/job/{job_id}/handover",
+    "/ui/playground/continue/{job_id}/{n}",
     "/ui/users/delete", "/ui/ipalias/delete", "/ui/ipalias/save-resolved",
     # Server → API Keys: each secret its own small form
     "/ui/server/api-key", "/ui/server/provider-token", "/ui/server/hf-token",
@@ -10602,6 +10603,11 @@ def _job_result_html(job_id: str, job: Optional[dict]):
             rp = jobs.result_path(job_id, r["n"])
             st = _glb_stats(rp[0]) if rp else None
         extra = _glb_stats_html(st)
+        if (r.get("mime") or "").lower().startswith("image/"):
+            extra += ('<div class="pg-cont">' + _btn("↻ Continue editing",
+                      f"/ui/playground/continue/{_q(job_id)}/{r['n']}", "secondary", sm=True,
+                      title="use this picture as the next source and paint a new mask")
+                      + "</div>")
         cells.append(f"<div>{_media_tag(src, r.get('mime'), r.get('kind'), cls='result', autoplay=True, glb_stats=st, name=r.get('name') or '')}{extra}</div>")
     imgs = "".join(cells)
     meta = job.get("meta") or {}
@@ -12261,6 +12267,64 @@ async def job_to_playground(job_id: str, request: Request):
     job = jobs.get(job_id)
     if job is None:
         raise HTTPException(404, "job not found")
+    q, ext2param = _job_pg_query(job)
+    meta = job.get("meta") or {}
+    user = _session_user(request) or "default"
+    stash = _pg_images.setdefault(user, {})
+    # The job's images REPLACE the kept ones: an older upload left under another slot
+    # name would otherwise still match the next alias by name and go out instead of the
+    # job's picture (prod 2026-11-14: Multiview job → Trellis-Low ran an old upload). Kept
+    # meshes/audio stay — a job does not store its uploaded files, so it cannot restore them.
+    for k in [k for k, v in stash.items() if isinstance(v, tuple) and _pg_is_image(v[1])]:
+        stash.pop(k, None)
+    for r in meta.get("input_images", []):
+        ip = jobs.input_path(job_id, r.get("n"))
+        if ip:
+            try:
+                with open(ip[0], "rb") as fh:
+                    slot = ext2param.get(r.get("slot"), r.get("slot"))
+                    # (filename, bytes) — the stash's shape since mesh uploads joined it
+                    stash[slot] = (r.get("filename") or f"{slot}.png", fh.read())
+            except OSError:
+                pass
+    return RedirectResponse(f"/ui/playground?{urlencode(q)}", status_code=303)
+
+
+async def pg_continue(job_id: str, n: int, request: Request):
+    """"↻ Continue editing" under an image result: the result becomes the next SOURCE
+    (`@source` and the source slot of the job's alias) and the kept mask is dropped —
+    it was painted for the old picture. Then the playground opens in edit mode with the
+    job's params. A pruned artifact is a 404 and the stash stays as it was."""
+    job = jobs.get(job_id)
+    rp = jobs.result_path(job_id, n) if job else None
+    if rp is None:
+        raise HTTPException(404, "this result is gone (finished jobs are pruned) — nothing changed")
+    try:
+        data = await asyncio.to_thread(_read_bytes, rp[0])
+    except OSError:
+        raise HTTPException(404, "this result is gone — nothing changed")
+    if not _pg_is_image(data):
+        raise HTTPException(404, "this result is not an image — nothing changed")
+    q, _ = _job_pg_query(job)
+    q["edit"] = "1"
+    stash = _pg_images.setdefault(_session_user(request) or "default", {})
+    stash.pop("@mask", None)
+    stash["@source"] = ("result.png", data)
+    for mp, sp in _pg_mask_pairs((store.get(job.get("alias", "")) or [None])[0]).items():
+        stash.pop(mp, None)
+        stash[sp] = ("result.png", data)
+    return RedirectResponse(f"/ui/playground?{urlencode(q)}", status_code=303)
+
+
+def _read_bytes(path: str) -> bytes:
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def _job_pg_query(job: dict) -> tuple:
+    """(playground query, {external name: param}) for a job: its alias and the params it
+    was sent with (+ the values the gateway drew), as Send to Playground and Continue
+    editing open it."""
     alias = job.get("alias", "")
     meta = job.get("meta") or {}
     inp = meta.get("inputs") or {}
@@ -12287,25 +12351,7 @@ async def job_to_playground(job_id: str, request: Request):
             q[f"p__{ext2param.get(k, k)}"] = str(val)
     for p, val in _job_drawn_values(mapping, meta).items():
         q[f"p__{p}"] = val
-    user = _session_user(request) or "default"
-    stash = _pg_images.setdefault(user, {})
-    # The job's images REPLACE the kept ones: an older upload left under another slot
-    # name would otherwise still match the next alias by name and go out instead of the
-    # job's picture (prod 2026-11-14: Multiview job → Trellis-Low ran an old upload). Kept
-    # meshes/audio stay — a job does not store its uploaded files, so it cannot restore them.
-    for k in [k for k, v in stash.items() if isinstance(v, tuple) and _pg_is_image(v[1])]:
-        stash.pop(k, None)
-    for r in meta.get("input_images", []):
-        ip = jobs.input_path(job_id, r.get("n"))
-        if ip:
-            try:
-                with open(ip[0], "rb") as fh:
-                    slot = ext2param.get(r.get("slot"), r.get("slot"))
-                    # (filename, bytes) — the stash's shape since mesh uploads joined it
-                    stash[slot] = (r.get("filename") or f"{slot}.png", fh.read())
-            except OSError:
-                pass
-    return RedirectResponse(f"/ui/playground?{urlencode(q)}", status_code=303)
+    return q, ext2param
 
 
 async def _job_handover_html(job_id: str, job: dict) -> str:
@@ -14751,6 +14797,7 @@ def register(app) -> None:
     app.add_api_route("/ui/job/{job_id}", job_detail_page, methods=["GET"])
     app.add_api_route("/ui/job/{job_id}/input/{n}", job_input, methods=["GET"])
     app.add_api_route("/ui/job/{job_id}/to-playground", job_to_playground, methods=["GET"])
+    app.add_api_route("/ui/playground/continue/{job_id}/{n}", pg_continue, methods=["POST"])
     app.add_api_route("/ui/job/{job_id}/cancel", job_cancel, methods=["POST"])
     app.add_api_route("/ui/job/{job_id}/handover", job_handover, methods=["POST"])
     app.add_api_route("/ui/dashboard", dashboard_page, methods=["GET"])

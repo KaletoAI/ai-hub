@@ -79,7 +79,10 @@ the new model's source and mask slots FIRST, whatever they are named, and never 
 the mask's bytes fill any other slot (name or order rule) — a mask in a reference slot
 is sent as a black/white picture and the job "succeeds". `edit=1` narrows the model
 list to `_pg_edit_rows` (non-empty `mask_slots`); beside Generate the selected
-model's price, or "price unknown" for a cloud model without one.
+model's price, or "price unknown" for a cloud model without one. "↻ Continue editing"
+(`pg_continue`, POST, under image results only) puts the result into `@source` and the
+job alias' source slot and DROPS `@mask` and the mask slot — the kept mask was painted
+for the old picture; a pruned artifact is a 404 with the stash untouched.
 `tests/test_playground_mask.py`.
 
 ### `adapters.py`

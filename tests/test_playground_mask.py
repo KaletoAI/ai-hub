@@ -12,7 +12,8 @@ import re
 import unittest
 
 import admin
-from tests.test_playground_files import (FakeGenRequest, PNG_JOB, _GenerateHarness,
+import jobs
+from tests.test_playground_files import (FakeGenRequest, PNG_JOB, _GenerateHarness,  # noqa: F401
                                          _img_alias)
 
 
@@ -190,6 +191,58 @@ class EditMode(_GenerateHarness):
         import store
         html = _form(store.get("inpaint")[0], vals={"model": "inpaint"})
         self.assertNotIn('class="pg-price', html)
+
+
+class ContinueEditing(_GenerateHarness):
+    """"↻ Continue editing": the result becomes the next source and the old mask goes —
+    a kept mask was painted for the OLD picture and would edit the wrong spot."""
+
+    def setUp(self):
+        super().setUp()
+        import store
+        from tests.test_playground_files import Blob
+        store.upsert("inpaint", _mask_alias())
+        self.res = _png_bytes(8, 8, (40, 50, 60))
+        self.jid = jobs.create("img2img", "inpaint", "comfy-a")
+        jobs.complete(self.jid, [Blob(self.res, "image/png", "image")],
+                      {"inputs": {"prompt": "a red hat", "params": {}}})
+        admin._pg_images["default"] = {"image": ("s.png", _png_bytes()), "@source": ("s.png", _png_bytes()),
+                                       "mask": ("mask.png", _png_bytes()), "@mask": ("mask.png", _png_bytes())}
+
+    def _go(self, n=0):
+        return asyncio.run(admin.pg_continue(self.jid, n, FakeGenRequest([])))
+
+    def test_continue_sets_source_clears_mask(self):
+        r = self._go()
+        st = admin._pg_images["default"]
+        self.assertEqual(st["@source"][1], self.res)
+        self.assertEqual(st["image"][1], self.res)
+        self.assertNotIn("@mask", st)
+        self.assertNotIn("mask", st)
+        self.assertEqual(r.status_code, 303)
+        loc = r.headers["location"]
+        self.assertIn("edit=1", loc)
+        self.assertIn("p__prompt=a+red+hat", loc)
+        self.assertIn("model=inpaint", loc)
+
+    def test_continue_missing_artifact(self):
+        before = dict(admin._pg_images["default"])
+        with self.assertRaises(admin.HTTPException) as cm:
+            self._go(7)
+        self.assertEqual(cm.exception.status_code, 404)
+        self.assertEqual(admin._pg_images["default"], before)
+
+    def test_continue_is_post_only(self):
+        self.assertIn("/ui/playground/continue/{job_id}/{n}", admin._POST_ACTIONS)
+        html, _ = admin._job_result_html(self.jid, jobs.get(self.jid))
+        self.assertIn(f'formaction="/ui/playground/continue/{self.jid}/0" formmethod="post"', html)
+
+    def test_button_only_for_images(self):
+        from tests.test_playground_files import Blob
+        jid = jobs.create("img2mesh", "inpaint", "comfy-a")
+        jobs.complete(jid, [Blob(b"glTF-ish", "model/gltf-binary", "file", "hero.glb")], None)
+        html, _ = admin._job_result_html(jid, jobs.get(jid))
+        self.assertNotIn("/ui/playground/continue/", html)
 
 
 if __name__ == "__main__":
