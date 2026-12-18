@@ -93,7 +93,12 @@ def images_response(view: dict, response_format: str) -> dict:
     which returns per-result kind+mime). Text/JSON side results (e.g. the prompt a
     magic-prompt node actually used, a .txt next to the image) stay out of `data`:
     OpenAI image clients decode every entry as media. The native job view keeps them.
-    Blocking in b64 mode (file reads) — call via asyncio.to_thread."""
+    The FIRST text/plain result is what the workflow's magic-prompt node wrote — the
+    prompt that really went into the encoder (or the raw prompt when the magic prompt
+    was off): every media entry carries it as OpenAI's `revised_prompt`. No text
+    result → no field ("unknown" for the client). Blocking (file reads) — call via
+    asyncio.to_thread."""
+    revised = _revised_prompt(view)
     data = []
     for r in view.get("results", []):
         mime = (r.get("mime") or "").lower()
@@ -108,8 +113,32 @@ def images_response(view: dict, response_format: str) -> dict:
                 entry["b64_json"] = base64.b64encode(fh.read()).decode()
         else:
             entry["url"] = r["url"]
+        if revised is not None:
+            entry["revised_prompt"] = revised
         data.append(entry)
     return {"created": int(time.time()), "data": data}
+
+
+REVISED_PROMPT_MAX = 64 * 1024        # a prompt, not a document — a bigger .txt is not one
+
+
+def _revised_prompt(view: dict) -> Optional[str]:
+    """Text of the job's first text/plain result, or None (none, unreadable, too big)."""
+    for r in view.get("results", []):
+        if (r.get("mime") or "").lower().split(";")[0].strip() != "text/plain":
+            continue
+        rp = jobs.result_path(view.get("job_id"), r["n"])
+        if not rp:
+            return None
+        try:
+            with open(rp[0], "rb") as fh:
+                raw = fh.read(REVISED_PROMPT_MAX + 1)
+        except OSError:
+            return None
+        if len(raw) > REVISED_PROMPT_MAX:
+            return None
+        return raw.decode("utf-8", "replace").strip()
+    return None
 
 
 def gen_done_or_502(view: dict) -> dict:

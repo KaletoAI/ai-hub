@@ -2047,9 +2047,17 @@ ComfyUI's cache), so the first job after one frees.
 - **OpenAI Images API** (for OpenAI image clients):
   - `POST /v1/images/generations` — JSON, text→image. Bonus: LocalAI-style
     `ref_images` (base64/URL list). Extra keys pass through as workflow params.
-  - `POST /v1/images/edits` — multipart; `image` file(s) + the OpenAI `mask` field
-    map positionally onto the workflow's image slots. `response_format` = `url`
+  - `POST /v1/images/edits` — multipart; `image` file(s) map positionally onto the
+    workflow's image slots. The OpenAI `mask` (transparent = edit; an opaque
+    black/white mask is read white = edit) goes into the alias's **mask slot** when it
+    has one (`role: mask`, e.g. the `… Inpaint` aliases, verified cloud models), else
+    into the next positional slot. Other form fields are workflow params; `"true"` /
+    `"false"` reach a boolean widget as real booleans. `response_format` = `url`
     (job-result URL, needs the Bearer key to fetch) or `b64_json` (inline).
+  - Both answer `data[]` with media only (`url`|`b64_json` + `mime`). When the
+    workflow writes a text result — the prompt a magic-prompt node actually used
+    (`use_magic_prompt`), or the raw prompt with it off — every entry carries it as
+    `revised_prompt`; no text result → no field.
   These are **synchronous** and block until the image is ready (and **park** if
   the backend is busy rather than `503`-ing).
 - **Native job API** — `POST /v1/generations` with `{model, prompt, mode, params}`.

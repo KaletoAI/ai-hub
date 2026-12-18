@@ -78,6 +78,31 @@ def image_size(data: bytes) -> tuple:
         raise MaskError(f"not a readable image ({e})") from None
 
 
+def from_openai(mask: bytes) -> bytes:
+    """An OpenAI Images-API mask → the hub format (L PNG, white = change). OpenAI marks
+    the area to edit TRANSPARENT; the rest is an opaque copy of the picture, which may
+    well hold white — so as soon as the mask has any transparency, alpha alone decides.
+    An opaque mask (a client that sends black/white) is read by luminance."""
+    try:
+        img = Image.open(io.BytesIO(bytes(mask or b"")))
+        img.load()
+    except (UnidentifiedImageError, OSError, ValueError) as e:
+        raise MaskError(f"mask is not a readable image ({e})") from None
+    if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
+        a = img.convert("RGBA").getchannel("A")
+        if a.getextrema()[0] < 128:
+            out = a.point(lambda v: 255 if v < 128 else 0)
+            return _png(out)
+    out = img.convert("L").point(lambda v: 255 if v >= 128 else 0)
+    return _png(out)
+
+
+def _png(img) -> bytes:
+    b = io.BytesIO()
+    img.save(b, "PNG")
+    return b.getvalue()
+
+
 def to_vendor(mask: bytes, conv: str, size: Optional[tuple] = None) -> bytes:
     """The hub-format mask (or an alpha mask) as a PNG in convention `conv`, scaled to
     `size` (the source image's (w, h)) with NEAREST so it stays binary."""

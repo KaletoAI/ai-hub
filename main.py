@@ -6344,6 +6344,23 @@ async def images_edits(request: Request, authorization: Optional[str] = Header(N
     routes = await asyncio.to_thread(get_gen_routes, alias)
     kind = adapters.cloud_kind(routes[0][1]) if routes else None
     catalog_media = kind in adapters.DYNAMIC_CATALOG_TYPES
+    # A slot with the mask ROLE (adapters.mask_slots) takes the OpenAI `mask` — never the
+    # next positional slot, which on an inpaint alias is a reference image. OpenAI masks
+    # are alpha (transparent = edit); maskedit.from_openai turns them into the hub's
+    # white = change, and run_generation converts that to the target's own convention.
+    mslots = await asyncio.to_thread(adapters.mask_slots, routes[0][1]) if routes else {}
+    mask_upload = {}
+    if masks and mslots:
+        mname = next(iter(mslots))
+        try:
+            mask_upload = {mname: await asyncio.to_thread(maskedit.from_openai, masks[0])}
+        except maskedit.MaskError as e:
+            raise HTTPException(400, f"`mask`: {e}")
+        drop = set(mslots)
+        mapping_ = routes[0][1].get("mapping") or {}
+        slots = [s for s in slots if s not in drop
+                 and ((mapping_.get(s) or {}).get("label") or "").strip() not in drop]
+        masks = []
     # LU Labs edits declare [input_image, input_image_mask]: one image + its mask land there
     # positionally. Elsewhere a mask has no fixed slot on a catalog model.
     if catalog_media and masks and not (kind == "lulabs" and len(images) == 1 and len(masks) == 1):
@@ -6355,7 +6372,8 @@ async def images_edits(request: Request, authorization: Optional[str] = Header(N
         raise HTTPException(400, detail)
     if catalog_media and len(images) > len(slots):
         raise HTTPException(400, f"model accepts at most {len(slots)} reference images")
-    logger.info(f"images/edits '{alias}': image_files={len(images)} mask_files={len(masks)} "  # where they land
+    logger.info(f"images/edits '{alias}': image_files={len(images)} "     # where they land
+                f"mask_files={len(masks) + len(mask_upload)} mask_slot={sorted(mask_upload)} "
                 f"slots={slots} "
                 f"scalar_keys={sorted(k for k, vs in f.items() if not isinstance((vs or [None])[0], (bytes, bytearray)))}")
     # OpenAI `mask` field → the next positional slot (the mask slot is normally last in
@@ -6371,7 +6389,8 @@ async def images_edits(request: Request, authorization: Optional[str] = Header(N
         "params": params,
         "output": {"n": count, "mode": "sync"},
     }
-    view = gen_done_or_502(await run_generation(native, request, upload_images=images_uploads(images, slots)))
+    view = gen_done_or_502(await run_generation(
+        native, request, upload_images={**images_uploads(images, slots), **mask_upload}))
     return JSONResponse(await asyncio.to_thread(          # b64 branch reads result files
         images_response, view, one("response_format") or "url"))
 

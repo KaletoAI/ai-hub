@@ -3604,6 +3604,10 @@ def _apply_mapping(wf: dict, mapping: dict, values: dict, protected: Optional[se
                 logger.warning(f"mapping: '{param}' → node {node}.{field} skipped — "
                                f"{type(v).__name__} is not a workflow value")
                 continue
+            if isinstance(inputs.get(field), bool) and isinstance(v, str):
+                # multipart (/v1/images/edits) sends "false": ComfyUI reads a BOOLEAN
+                # widget as bool(value), so any non-empty string switched it ON
+                v = _coerce(v, True)
             inputs[field] = v
             applied[param] = v
     return applied

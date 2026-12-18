@@ -2180,6 +2180,21 @@ slot mapping, `images_response`); imports only the leaf `jobs`. `main.py`
 keeps the endpoints and passes the alias's image `slots` in (one
 `_gen_image_slots` lookup per request).
 
+`images_response` keeps text/JSON results out of `data[]` (clients decode every entry
+as media, 18c701a) and puts the FIRST text/plain result into every entry as OpenAI's
+`revised_prompt` — the prompt a magic-prompt node really encoded (SaveText); no text
+result → no field, read capped at 64 KB. `/v1/images/edits` routes the OpenAI `mask`
+into a slot with the mask ROLE (`adapters.mask_slots`) after `maskedit.from_openai`
+(any transparency → alpha decides, transparent = change; else luminance): the old
+positional rule put it into the next slot, on an inpaint alias a REFERENCE image, and
+the job succeeded. Multipart sends every field as a string, and ComfyUI reads a
+BOOLEAN widget as `bool(value)` — `"false"` was ON; `adapters._apply_mapping` coerces a
+string into a field whose workflow value is a bool. `tests/test_revised_prompt.py`.
+
+Text results in the console (`admin._text_result_html`): the Media Playground result
+column and the job page show a `text/*` artifact READABLE (capped 64 KB) below the
+pictures instead of as a download card. `tests/test_text_results.py`.
+
 ### `reasoning.py`
 
 Pure functions for the normalized thinking toggle, no
