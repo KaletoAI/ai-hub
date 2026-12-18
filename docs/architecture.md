@@ -57,7 +57,11 @@ mask slot but no table entry is offered as a plain image slot, never guessed. Lo
 inpaint workflows read the mask via `LoadImage` + `ImageToMask(red)` and edit a
 crop around it (`Bounded Image Crop with Mask` → `SetLatentNoiseMask` → `Bounded
 Image Blend with Mask`): the plain latent mask let Ideogram draw objects bigger than
-the mask and cut them at its edge. `tests/test_mask_edit.py`.
+the mask and cut them at its edge. Dispatch: `main._prepare_masks` converts per
+(kind, model) of each candidate (`_mask_key`) in a worker thread inside
+`run_generation` BEFORE `jobs.create` — a mask without its source image or an
+unreadable one is a 400, never a job that edits nothing (or a billed task); `build_req`
+picks the candidate's variant, so a failover re-derives it. `tests/test_mask_edit.py`.
 
 ### `adapters.py`
 

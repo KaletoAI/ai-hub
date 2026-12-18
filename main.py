@@ -45,6 +45,7 @@ import stats
 import store
 import modelsync
 import loratags
+import maskedit
 from model_kinds import (MEDIA_TYPES, audio_task, audio_task_from_types,
                          generation_types, model_types)
 import hostapi
@@ -5434,6 +5435,52 @@ def _clamp_ttl(v) -> Optional[int]:
     return min(v, cap) if cap > 0 else v
 
 
+def _mask_key(cand: dict) -> tuple:
+    """What a candidate's mask conversion depends on: its kind and catalog model
+    (a ComfyUI workflow always takes the hub format)."""
+    k = adapters.cloud_kind(cand)
+    return (k, str(cand.get("model") or "")) if k else ("comfyui", "")
+
+
+def _prepare_masks(cand: dict, images: dict) -> dict:
+    """`images` with every mask slot of `cand` converted to the candidate's convention
+    (maskedit) and scaled to its source image. Keys may be the public name or, on a
+    ComfyUI alias, the mapping param. Blocking (PIL) — call it in a worker thread.
+    Returns `images` itself when it carries no mask."""
+    slots = adapters.mask_slots(cand)
+    if not slots or not images:
+        return images
+    names: dict = {}                       # public name → every key a client may use
+    for p, m in (cand.get("mapping") or {}).items():
+        lbl = ((m or {}).get("label") or "").strip() or p
+        names.setdefault(lbl, {lbl}).add(p)
+
+    def key_of(pub: str) -> Optional[str]:
+        return next((k for k in names.get(pub, {pub}) if images.get(k)), None)
+
+    if all(key_of(ms) is None for ms in slots):
+        return images
+    out = dict(images)
+    k = adapters.cloud_kind(cand)
+    conv = maskedit.convention(k, str(cand.get("model") or "")) if k else "white"
+    for mslot, src in slots.items():
+        mk = key_of(mslot)
+        if mk is None:
+            continue
+        sk = key_of(src)
+        if sk is None:
+            raise HTTPException(400, f"`{mslot}` is the mask of `{src}` — send that image too")
+        try:
+            size = maskedit.image_size(images[sk])
+        except maskedit.MaskError:
+            raise HTTPException(400, f"`{src}` is not a readable image") from None
+        try:
+            out[mk] = maskedit.to_vendor(images[mk], conv, size)
+        except maskedit.MaskError as e:
+            raise HTTPException(400, f"`{mslot}`: {e}") from None
+    return out
+
+
 async def run_generation(body: dict, request: Request,
                          upload_images: Optional[dict] = None,
                          upload_files: Optional[dict] = None) -> dict:
@@ -5502,6 +5549,20 @@ async def run_generation(body: dict, request: Request,
                or _missing_required_file(c0, params, upload_files))
     if refusal:
         raise HTTPException(400, refusal)
+    # Masks in each candidate's own convention, sized to the source image — computed
+    # (PIL, in a thread) BEFORE the job exists: a mask without its image or an
+    # unreadable one is a 400 here, never a job (or a paid task) that edits nothing.
+    mask_variants: dict = {}
+    if upload_images:
+        for _b, _c in routes:
+            if _mask_key(_c) not in mask_variants:
+                mask_variants[_mask_key(_c)] = await asyncio.to_thread(_prepare_masks, _c, upload_images)
+
+    def _images_for(cand: dict) -> dict:
+        key = _mask_key(cand)
+        if key not in mask_variants:        # a parked job's late candidate: rare, small
+            mask_variants[key] = _prepare_masks(cand, upload_images or {})
+        return mask_variants[key]
 
     def build_req(backend: dict, cand: dict) -> NormalizedRequest:
         # `job_id` below is bound by the time this runs (dispatch happens after the job
@@ -5511,7 +5572,7 @@ async def run_generation(body: dict, request: Request,
             inputs=inputs, params=params,
             workflow=cand.get("workflow"), workflow_json=cand.get("workflow_json"),
             node_mapping=cand.get("mapping") or {}, fixed=cand.get("fixed") or [],
-            upload_images=dict(upload_images or {}), raw=request,
+            upload_images=dict(_images_for(cand) if upload_images else {}), raw=request,
             upload_files=dict(upload_files or {}), upload_prefix=_upload_prefix(job_id),
             job_id=job_id,                                        # keys the live progress feed
             loras=body.get("loras"), output_node=(cand.get("output_node") or None),

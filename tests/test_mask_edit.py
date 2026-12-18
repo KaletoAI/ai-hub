@@ -159,5 +159,83 @@ class MaskRoleEditor(unittest.TestCase):
         self.assertIn('name="maskfor__mask"', html)
 
 
+class MaskDispatch(unittest.TestCase):
+    """main._prepare_masks: the mask reaches each backend in ITS convention and at the
+    source image's size; a mask without its image, or an unreadable one, is refused
+    BEFORE a job (and a paid cloud task) exists."""
+
+    @classmethod
+    def setUpClass(cls):
+        import tests.test_gen_inputs as gi       # imports main inside a temp cwd
+        cls.main = gi.main
+
+    def _src(self, w, h):
+        return _png(Image.new("RGB", (w, h), (90, 90, 90)))
+
+    def test_gpt_gets_alpha(self):
+        out = self.main._prepare_masks(_wiro_cand("openai/gpt-image-2"),
+                                       {"input_image": self._src(8, 8), "input_image_mask": _mask8()})
+        m = Image.open(io.BytesIO(out["input_image_mask"]))
+        self.assertEqual(m.mode, "RGBA")
+        self.assertEqual(m.getpixel((2, 2))[3], 0)
+        self.assertEqual(m.getpixel((0, 0))[3], 255)
+
+    def test_comfy_mask_resized(self):
+        cand = _comfy_cand({"node": "70", "field": "image", "role": "mask", "mask_for": "image"})
+        out = self.main._prepare_masks(cand, {"image": self._src(32, 24), "mask": _mask8()})
+        m = Image.open(io.BytesIO(out["mask"]))
+        self.assertEqual(m.size, (32, 24))
+        self.assertEqual(m.convert("L").getpixel((9, 7)), 255)
+
+    def test_label_keys_work_too(self):
+        cand = _comfy_cand({"node": "70", "field": "image", "role": "mask", "mask_for": "image"})
+        out = self.main._prepare_masks(cand, {"reference image 1": self._src(16, 16), "mask": _mask8()})
+        self.assertEqual(Image.open(io.BytesIO(out["mask"])).size, (16, 16))
+
+    def test_mask_without_source_400(self):
+        from fastapi import HTTPException
+        cand = _comfy_cand({"node": "70", "field": "image", "role": "mask", "mask_for": "image"})
+        with self.assertRaises(HTTPException) as cm:
+            self.main._prepare_masks(cand, {"mask": _mask8()})
+        self.assertEqual(cm.exception.status_code, 400)
+        self.assertIn("reference image 1", cm.exception.detail)
+
+    def test_bad_mask_400(self):
+        from fastapi import HTTPException
+        with self.assertRaises(HTTPException) as cm:
+            self.main._prepare_masks(_wiro_cand("openai/gpt-image-2"),
+                                     {"input_image": self._src(8, 8), "input_image_mask": b"junk"})
+        self.assertEqual(cm.exception.status_code, 400)
+
+    def test_no_mask_untouched(self):
+        imgs = {"input_image": self._src(8, 8)}
+        self.assertIs(self.main._prepare_masks(_wiro_cand("openai/gpt-image-2"), imgs), imgs)
+
+    def test_refused_before_job(self):
+        """run_generation: the 400 comes before jobs.create — no job row, no task."""
+        import asyncio
+        from fastapi import HTTPException
+        main = self.main
+        cand = _comfy_cand({"node": "70", "field": "image", "role": "mask", "mask_for": "image"})
+        orig_pick, orig_create = main._gen_pick, main.jobs.create
+
+        async def pick(alias, force, body):
+            return [({"name": "rtx", "type": "comfyui"}, cand)], False, None
+        created = []
+        main._gen_pick = pick
+        main.jobs.create = lambda *a, **k: created.append(a) or "x"
+        try:
+            class R:
+                headers = {}
+                state = type("S", (), {})()
+            with self.assertRaises(HTTPException) as cm:
+                asyncio.run(main.run_generation({"model": "a", "prompt": "p"}, R(),
+                                                upload_images={"mask": _mask8()}))
+            self.assertEqual(cm.exception.status_code, 400)
+            self.assertEqual(created, [])
+        finally:
+            main._gen_pick, main.jobs.create = orig_pick, orig_create
+
+
 if __name__ == "__main__":
     unittest.main()

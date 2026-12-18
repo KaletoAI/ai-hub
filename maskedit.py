@@ -57,6 +57,15 @@ def _change_map(img: Image.Image) -> Image.Image:
     return Image.eval(img.convert("L"), lambda v: 255 if v >= 128 else 0)
 
 
+def image_size(data: bytes) -> tuple:
+    """(w, h) of an image — the size a mask is scaled to. MaskError when unreadable."""
+    try:
+        with Image.open(io.BytesIO(bytes(data or b""))) as im:
+            return im.size
+    except (UnidentifiedImageError, OSError, ValueError) as e:
+        raise MaskError(f"not a readable image ({e})") from None
+
+
 def to_vendor(mask: bytes, conv: str, size: Optional[tuple] = None) -> bytes:
     """The hub-format mask (or an alpha mask) as a PNG in convention `conv`, scaled to
     `size` (the source image's (w, h)) with NEAREST so it stays binary."""
