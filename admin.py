@@ -354,7 +354,7 @@ p.hint{color:var(--dim);margin:0 0 14px;max-width:62ch;line-height:1.5}
 .field{display:grid;grid-template-columns:var(--flab,140px) minmax(0,1fr);column-gap:14px;row-gap:3px;align-items:center;margin:10px 0}
 .field>label{grid-column:1;text-align:left;color:var(--dim);font-size:13px;line-height:1.4}
 .field:has(textarea)>label{align-self:start;padding-top:8px}
-.field>.control{grid-column:2;min-width:0;max-width:480px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.field>.control{grid-column:2;min-width:0;max-width:none;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 /* An input next to buttons (API key: Generate, Copy) keeps a usable width — the buttons
    wrap under it instead of squeezing it to a sliver (it measured 82 px at 1000 px). */
 .field>.control>input:not([type=checkbox]):not([type=radio]),.field>.control>select{flex:1 1 220px;min-width:0}
@@ -374,7 +374,21 @@ input:focus,select:focus,textarea:focus{border-color:var(--accent)}
 .pg-hist-thumb{display:inline-block;margin-top:6px}
 .pg-hist-thumb[hidden]{display:none}
 .pg-hist-thumb img{display:block;max-width:160px;max-height:120px;border:1px solid var(--line-2);border-radius:6px;background:var(--input)}
-textarea{height:auto;min-height:60px;padding:8px 10px;font-family:ui-monospace,monospace;font-size:12px;line-height:1.5}
+/* Media Playground image slot = one CARD: its name as the heading, the picture that will
+   be sent, then every way to change it. A label beside a tall stack of upload, picker,
+   "kept" and thumbnail read as belonging to the neighbouring slot. */
+.pg-card{border:1px solid var(--line-2);border-radius:10px;padding:10px 12px;margin:12px 0;background:var(--row)}
+.pg-card-h{display:flex;align-items:center;gap:8px;margin:0 0 8px}
+.pg-card-t{margin:0;font-size:13px;font-weight:600;color:var(--text-hi);flex:1;min-width:0;overflow-wrap:anywhere}
+.pg-card-h .badge{margin-left:0}
+.pg-card-prevbox{position:relative;display:inline-block;max-width:100%;line-height:0}
+.pg-card-prev{display:block;max-width:100%;max-height:360px;border-radius:6px;border:1px solid var(--line-2);background:var(--input)}
+.pg-card-prev[hidden]{display:none}
+.pg-card-acts{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+.pg-card-acts .pg-hist{flex:1 1 240px;margin:0;width:auto}
+.pg-up input{display:none}
+.pg-card .pg-hist-thumb{display:none!important}
+.pg-card-src{font-size:12px;margin-top:4px;overflow-wrap:anywhere}textarea{field-sizing:content;max-height:60vh;height:auto;min-height:60px;padding:8px 10px;font-family:ui-monospace,monospace;font-size:12px;line-height:1.5}
 input[type=file]{padding:7px 10px;height:auto}
 input[type=checkbox]{width:auto;height:auto;margin:0 6px 0 0;vertical-align:middle;accent-color:var(--btn)}
 /* Keyboard focus must be visible — the inputs above set outline:none for the mouse. */
@@ -9915,6 +9929,40 @@ restore();
 # the model picker (the hidden <select> stays the form value), matching the option
 # text AND value — the value starts with the full job id, so a pasted id finds it.
 # An image pick shows a small thumbnail (option data-src) that links to full size.
+# Image cards (_playground_form.img_card): a picked file or job artifact shows in the
+# card AT ONCE, before anything is posted; "✕ Remove" empties the card and enables its
+# hidden clear__<param>. Delegated listeners on document, installed once (gwPgCard), so
+# cards a live morph brings in need no re-binding.
+_PG_CARD_JS = """<script>(function(){
+if(window.gwPgCard)return;window.gwPgCard=1;
+function card(el){while(el&&!(el.classList&&el.classList.contains('pg-card')))el=el.parentNode;return el;}
+function show(c,src,note){
+ var im=c.querySelector('.pg-card-prev');
+ if(src){im.src=src;im.hidden=false;}else{im.removeAttribute('src');im.hidden=true;}
+ var s=c.querySelector('.pg-card-src');if(s)s.textContent=note||'';
+ c.dispatchEvent(new CustomEvent('pg-card-image',{bubbles:true}));
+}
+function clearFlag(c,on){var cl=c.querySelector('input[name^="clear__"]');if(cl)cl.disabled=!on;}
+document.addEventListener('change',function(e){
+ var t=e.target,c=card(t);if(!c)return;
+ if(t.type==='file'&&t.files&&t.files[0]){
+  var f=t.files[0],r=new FileReader();
+  r.onload=function(){show(c,r.result,'new upload · '+f.name);};r.readAsDataURL(f);clearFlag(c,false);
+ }else if(t.tagName==='SELECT'&&t.name.indexOf('hist__')===0){
+  var o=t.options[t.selectedIndex],s=o?o.getAttribute('data-src'):'';
+  if(s){show(c,s,'from job · '+o.text);clearFlag(c,false);}
+ }
+});
+document.addEventListener('click',function(e){
+ var b=e.target.closest?e.target.closest('[data-pg-remove]'):null;if(!b)return;
+ var c=card(b);if(!c)return;
+ var fi=c.querySelector('input[type=file]');if(fi)fi.value='';
+ var se=c.querySelector('select[name^="hist__"]');if(se)se.selectedIndex=0;
+ var hi=c.querySelector('[data-pg-hist] input[type=text]');if(hi)hi.value='';
+ show(c,'','removed — not sent');clearFlag(c,true);
+});
+})();</script>"""
+
 _PG_HIST_JS = """<script>(function(){
 var boxes=document.querySelectorAll('[data-pg-hist]');
 for(var b=0;b<boxes.length;b++)enhance(boxes[b],b);
@@ -10038,6 +10086,32 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
                 + (f' <span class="muted">from {_esc(src)}</span>' if src and src != param else "")
                 + ' <label class="muted" style="font-weight:normal">'
                   f'<input type="checkbox" name="clear__{_esc(param)}"> clear</label>' + thumb)
+    def img_card(param: str, label: str, accept: str, note: str, src: str = "") -> str:
+        # One card per image slot (see .pg-card). `src` = the stash key that fills it
+        # (_pg_slot_sources) — its picture is the preview, i.e. exactly what is sent.
+        # "✕ Remove" enables the hidden clear__<param> (generate() drops the kept one).
+        kept_t = (kept or {}).get(src) if src else None
+        url = ""
+        if isinstance(kept_t, tuple) and _pg_is_image(kept_t[1]):
+            url = (f"/ui/playground/kept/{_q(src)}?v="
+                   f"{hashlib.sha1(bytes(kept_t[1])).hexdigest()[:12]}")
+        prev = (f'<img class="pg-card-prev" src="{url}" alt="{_esc(label)}">' if url else
+                f'<img class="pg-card-prev" hidden alt="{_esc(label)}">')
+        if isinstance(kept_t, tuple):
+            status = '<span class="badge ok">✓ kept</span>'
+            srcline = (_esc(kept_t[0]) + (f" · from {_esc(src)}" if src != param else ""))
+        else:
+            status, srcline = note, ""
+        return (f'<div class="pg-card" data-k="img-{_esc(param)}" data-slot="{_esc(param)}">'
+                f'<div class="pg-card-h"><h3 class="pg-card-t">{_esc(label)}</h3>{status}</div>'
+                f'<div class="pg-card-prevbox">{prev}</div>'
+                '<div class="pg-card-acts">'
+                f'<label class="btn secondary sm pg-up">Upload<input type="file" '
+                f'name="img__{_esc(param)}" accept="{_esc(accept)}"></label>'
+                f'{hist(param, "image")}'
+                '<button type="button" class="btn secondary sm" data-pg-remove>✕ Remove</button>'
+                f'<input type="hidden" name="clear__{_esc(param)}" value="on" disabled></div>'
+                f'<div class="pg-card-src muted">{srcline}</div></div>')
     # Keep the grouped select as the form value; enhance it with an inline search picker.
     groups = {}
     for row in aliases:
@@ -10091,12 +10165,10 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
             rows += _field(x["name"], f'<input type="file" name="file__{_esc(x["name"])}" '
                                       f'accept="{_esc(acc)}"> {hist(x["name"], "file")}{extra}')
         for i in images:
-            extra = (kept_badge(i["name"], src=img_src[i["name"]])
-                     if i["name"] in img_src else
-                     ' <span class="muted">required</span>' if i["required"] else
-                     ' <span class="muted">optional · empty → not sent</span>')
-            rows += _field(i["name"], f'<input type="file" name="img__{_esc(i["name"])}" '
-                                      f'accept="image/png,image/jpeg"> {hist(i["name"], "image")}{extra}')
+            note = ('<span class="muted">required</span>' if i["required"] else
+                    '<span class="muted">optional · empty → not sent</span>')
+            rows += img_card(i["name"], i["name"], "image/png,image/jpeg", note,
+                             img_src.get(i["name"], ""))
         for p in params:
             cur = v(p["name"]) or ("" if p.get("default") in (None, "") else str(p["default"]))
             if p.get("choices"):
@@ -10126,16 +10198,10 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
         label = (m or {}).get("label") or p
         if p in imgset:
             emode = adapters.slot_empty_mode(m)
-            if p in img_src:
-                extra = kept_badge(p, src=img_src[p])
-            elif emode == "required":
-                extra = ' <span class="muted">required — no placeholder</span>'
-            elif emode == "disable":
-                extra = ' <span class="muted">empty → loader node disabled</span>'
-            else:
-                extra = ' <span class="muted">empty → 8×8 placeholder</span>'
-            rows += _field(label, f'<input type="file" name="img__{_esc(p)}" accept="image/*"> '
-                                  f'{hist(p, "image")}{extra}')
+            note = ('<span class="muted">required — no placeholder</span>' if emode == "required" else
+                    '<span class="muted">empty → loader node disabled</span>' if emode == "disable" else
+                    '<span class="muted">empty → 8×8 placeholder</span>')
+            rows += img_card(p, label, "image/*", note, img_src.get(p, ""))
         elif adapters.is_file_param(p, m):
             # A mesh param takes a real file (uploaded, or an earlier job's result) —
             # sent as the API's `files`. The old text field stays as the second way in:
@@ -10229,7 +10295,7 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
             + rows
             + '<p class="hint">Uses <code>POST /v1/generations</code>; results update here. '
               'Catalog models need no alias. Reference uploads are kept for the next generation.</p></form>'
-            + pg_switch_js + _PG_MODEL_JS + _PG_HIST_JS)
+            + pg_switch_js + _PG_MODEL_JS + _PG_HIST_JS + _PG_CARD_JS)
 
 
 def _playground_guide(model: str, cand: Optional[dict] = None) -> tuple[str, str]:
