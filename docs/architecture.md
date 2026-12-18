@@ -63,6 +63,19 @@ the mask and cut them at its edge. Dispatch: `main._prepare_masks` converts per
 unreadable one is a 400, never a job that edits nothing (or a billed task); `build_req`
 picks the candidate's variant, so a failover re-derives it. `tests/test_mask_edit.py`.
 
+Playground (`admin._playground_form`): every image slot is a CARD (`.pg-card`, its
+name as heading, the picture that will be sent as preview, Upload / job picker /
+"✕ Remove" — Remove enables a hidden `clear__<slot>`; `_PG_CARD_JS` shows a picked
+file at once). A mask slot has no card: its brush (`_PG_MASK_JS`, a canvas at the
+source's natural size) lives on its SOURCE's card (`_pg_mask_pairs` maps
+`mask_slots` to playground keys), and on submit goes out as a black/white PNG data
+URL in `maskdata__<slot>` — untouched → nothing posted (the kept mask stays), painted
+empty → `clear__<slot>`. The card is `data-live-skip`: the 2 s live tick would
+otherwise replace a half-painted canvas. `generate()` refuses a `maskdata` that is
+not a readable PNG (400, no job) and stashes source and mask also under `@source` /
+`@mask` — role keys that never go out as images (`_pg_slot_sources` skips `@` keys).
+`tests/test_playground_mask.py`.
+
 ### `adapters.py`
 
 The pluggable per-backend protocol seam. `BackendAdapter`

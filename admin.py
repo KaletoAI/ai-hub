@@ -388,7 +388,12 @@ input:focus,select:focus,textarea:focus{border-color:var(--accent)}
 .pg-card-acts .pg-hist{flex:1 1 240px;margin:0;width:auto}
 .pg-up input{display:none}
 .pg-card .pg-hist-thumb{display:none!important}
-.pg-card-src{font-size:12px;margin-top:4px;overflow-wrap:anywhere}textarea{field-sizing:content;max-height:60vh;height:auto;min-height:60px;padding:8px 10px;font-family:ui-monospace,monospace;font-size:12px;line-height:1.5}
+.pg-card-src{font-size:12px;margin-top:4px;overflow-wrap:anywhere}
+.pg-mask-cv{position:absolute;left:0;top:0;width:100%;height:100%;opacity:.45;cursor:crosshair;touch-action:none;border-radius:6px}
+.pg-mask-cv[hidden],.pg-mask-tools[hidden]{display:none}
+.pg-mask-tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+.pg-mask-tools input[type=range]{width:120px;height:auto;padding:0;vertical-align:middle}
+.pg-mask-tools .btn[aria-pressed=true]{background:var(--btn)}textarea{field-sizing:content;max-height:60vh;height:auto;min-height:60px;padding:8px 10px;font-family:ui-monospace,monospace;font-size:12px;line-height:1.5}
 input[type=file]{padding:7px 10px;height:auto}
 input[type=checkbox]{width:auto;height:auto;margin:0 6px 0 0;vertical-align:middle;accent-color:var(--btn)}
 /* Keyboard focus must be visible — the inputs above set outline:none for the mouse. */
@@ -9597,6 +9602,19 @@ def _pg_is_image(data) -> bool:
             or (b[:4] == b"RIFF" and b[8:12] == b"WEBP"))
 
 
+def _pg_mask_pairs(cand: Optional[dict]) -> dict:
+    """{mask param: source param} of an alias, in the PLAYGROUND's keys (mapping params
+    on a ComfyUI alias, public names on a cloud model) — adapters.mask_slots speaks
+    public names (labels)."""
+    slots = adapters.mask_slots(cand) if cand else {}
+    if not slots or adapters.cloud_kind(cand):
+        return dict(slots)
+    pub2p = {}
+    for p, m in (cand.get("mapping") or {}).items():
+        pub2p[((m or {}).get("label") or "").strip() or p] = p
+    return {pub2p.get(ms, ms): pub2p.get(src, src) for ms, src in slots.items()}
+
+
 def _pg_slot_sources(stash: dict, slots) -> dict:
     """{image slot of the alias: stash key that fills it} — the ONE rule the form's
     "✓ kept" row and generate() share, so what is shown is what is sent.
@@ -9610,7 +9628,8 @@ def _pg_slot_sources(stash: dict, slots) -> dict:
     named = {s: s for s in slots if s in stash}
     if named or not slots:
         return named
-    spare = [k for k, v in stash.items() if isinstance(v, tuple) and _pg_is_image(v[1])]
+    spare = [k for k, v in stash.items()
+             if not k.startswith("@") and isinstance(v, tuple) and _pg_is_image(v[1])]
     return dict(zip(slots, spare))
 
 # Mesh uploads the file picker offers, and what a stashed extension means on the
@@ -9963,6 +9982,103 @@ document.addEventListener('click',function(e){
 });
 })();</script>"""
 
+# The mask brush on a source card (_playground_form.mask_parts). The mask is a canvas
+# over the preview at the picture's NATURAL size, red strokes at 45 %; on submit it goes
+# out as a black/white PNG data URL in maskdata__<slot> (white = change). Untouched →
+# nothing is sent and a kept mask stays; painted empty → clear__<slot>. A new source
+# picture clears the mask (it belonged to the old one). Delegated listeners, installed
+# once (gwPgMask); the card is data-live-skip so the 2 s live tick never replaces it.
+_PG_MASK_JS = """<script>(function(){
+if(window.gwPgMask)return;window.gwPgMask=1;
+function card(el){while(el&&!(el.classList&&el.classList.contains('pg-card')))el=el.parentNode;return el;}
+function st(c){if(!c._m)c._m={tool:'paint',down:false,touched:false,opened:false};return c._m;}
+function cv(c){return c.querySelector('.pg-mask-cv');}
+function fit(c){
+ var im=c.querySelector('.pg-card-prev'),v=cv(c);
+ if(!im||im.hidden||!im.naturalWidth)return false;
+ if(v.width!==im.naturalWidth||v.height!==im.naturalHeight){v.width=im.naturalWidth;v.height=im.naturalHeight;}
+ return true;
+}
+function loadKept(c){
+ var src=c.getAttribute('data-mask-src');if(!src)return;
+ var img=new Image();
+ img.onload=function(){
+  var v=cv(c);if(!fit(c))return;
+  var t=document.createElement('canvas');t.width=v.width;t.height=v.height;
+  var tx=t.getContext('2d');tx.drawImage(img,0,0,v.width,v.height);
+  var d=tx.getImageData(0,0,v.width,v.height),p=d.data;
+  for(var i=0;i<p.length;i+=4){var on=(p[i]+p[i+1]+p[i+2])/3>=128&&p[i+3]>=128;p[i]=255;p[i+1]=0;p[i+2]=0;p[i+3]=on?255:0;}
+  v.getContext('2d').putImageData(d,0,0);
+ };
+ img.src=src;
+}
+function whenLoaded(c,fn){
+ var im=c.querySelector('.pg-card-prev');
+ if(im.complete&&im.naturalWidth)fn();else im.addEventListener('load',fn,{once:true});
+}
+function toggle(c){
+ var im=c.querySelector('.pg-card-prev');
+ if(!im||im.hidden){alert('Pick an image first, then paint its mask.');return;}
+ var tools=c.querySelector('.pg-mask-tools'),v=cv(c),on=v.hidden;
+ v.hidden=!on;tools.hidden=!on;
+ if(on&&!st(c).opened){st(c).opened=true;whenLoaded(c,function(){fit(c);loadKept(c);});}
+}
+function pos(v,e){var r=v.getBoundingClientRect();return{x:(e.clientX-r.left)*v.width/r.width,y:(e.clientY-r.top)*v.height/r.height,s:v.width/r.width};}
+function dot(c,e){
+ var v=cv(c),s=st(c),p=pos(v,e),x=v.getContext('2d');
+ var r=(Number(c.querySelector('[data-pg-brush]').value)||48)/2*p.s;
+ x.globalCompositeOperation=s.tool==='erase'?'destination-out':'source-over';
+ x.fillStyle='#f00';x.strokeStyle='#f00';x.lineWidth=2*r;x.lineCap='round';
+ if(s.last){x.beginPath();x.moveTo(s.last.x,s.last.y);x.lineTo(p.x,p.y);x.stroke();}
+ x.beginPath();x.arc(p.x,p.y,r,0,Math.PI*2);x.fill();s.last=p;s.touched=true;
+}
+function isCv(t){return t&&t.classList&&t.classList.contains('pg-mask-cv');}
+document.addEventListener('pointerdown',function(e){
+ if(!isCv(e.target))return;var c=card(e.target);e.preventDefault();
+ e.target.setPointerCapture(e.pointerId);st(c).down=true;st(c).last=null;dot(c,e);
+});
+document.addEventListener('pointermove',function(e){if(isCv(e.target)){var c=card(e.target);if(st(c).down)dot(c,e);}});
+document.addEventListener('pointerup',function(e){var c=card(e.target);if(c&&c._m){c._m.down=false;c._m.last=null;}});
+document.addEventListener('click',function(e){
+ var t=e.target,c=card(t);if(!c||!c.hasAttribute('data-mask-slot')||!t.closest)return;
+ if(t.closest('[data-pg-mask]')){toggle(c);return;}
+ var tool=t.closest('[data-pg-tool]');
+ if(tool){
+  st(c).tool=tool.getAttribute('data-pg-tool');
+  var bs=c.querySelectorAll('[data-pg-tool]');
+  for(var i=0;i<bs.length;i++)bs[i].setAttribute('aria-pressed',bs[i]===tool?'true':'false');
+  return;
+ }
+ var v=cv(c),x=v.getContext('2d');
+ if(t.closest('[data-pg-mclear]')){x.clearRect(0,0,v.width,v.height);st(c).touched=true;return;}
+ if(t.closest('[data-pg-minvert]')){
+  var d=x.getImageData(0,0,v.width,v.height),p=d.data;
+  for(var j=0;j<p.length;j+=4){p[j]=255;p[j+1]=0;p[j+2]=0;p[j+3]=p[j+3]>=128?0:255;}
+  x.putImageData(d,0,0);st(c).touched=true;
+ }
+});
+document.addEventListener('pg-card-image',function(e){
+ var c=e.target;if(!c.hasAttribute||!c.hasAttribute('data-mask-slot'))return;
+ var v=cv(c);v.getContext('2d').clearRect(0,0,v.width,v.height);st(c).touched=true;
+ var im=c.querySelector('.pg-card-prev');
+ if(im.hidden){v.hidden=true;c.querySelector('.pg-mask-tools').hidden=true;}
+ else whenLoaded(c,function(){fit(c);});
+});
+document.addEventListener('submit',function(e){
+ var cs=e.target.querySelectorAll?e.target.querySelectorAll('.pg-card[data-mask-slot]'):[];
+ for(var k=0;k<cs.length;k++){
+  var c=cs[k];if(!c._m||!c._m.touched)continue;
+  var v=cv(c),slot=c.getAttribute('data-mask-slot');
+  var ta=c.querySelector('textarea[name="maskdata__'+slot+'"]'),cl=c.querySelector('input[name="clear__'+slot+'"]');
+  var d=v.getContext('2d').getImageData(0,0,v.width,v.height),p=d.data,any=false;
+  for(var i=0;i<p.length;i+=4){var on=p[i+3]>=128;if(on)any=true;p[i]=p[i+1]=p[i+2]=on?255:0;p[i+3]=255;}
+  if(!any){ta.value='';if(cl)cl.disabled=false;continue;}
+  var t=document.createElement('canvas');t.width=v.width;t.height=v.height;t.getContext('2d').putImageData(d,0,0);
+  ta.value=t.toDataURL('image/png');if(cl)cl.disabled=true;
+ }
+},true);
+})();</script>"""
+
 _PG_HIST_JS = """<script>(function(){
 var boxes=document.querySelectorAll('[data-pg-hist]');
 for(var b=0;b<boxes.length;b++)enhance(boxes[b],b);
@@ -10086,6 +10202,35 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
                 + (f' <span class="muted">from {_esc(src)}</span>' if src and src != param else "")
                 + ' <label class="muted" style="font-weight:normal">'
                   f'<input type="checkbox" name="clear__{_esc(param)}"> clear</label>' + thumb)
+    pairs = _pg_mask_pairs(cand)                  # {mask param: source param}
+    mask_of = {s: mp for mp, s in pairs.items()}
+
+    def mask_parts(mp: str) -> tuple:
+        # (status badge, card attributes, tools row, canvas, hidden fields) of the mask
+        # that belongs to this card's image — the mask slot has no card of its own.
+        mk = (kept or {}).get(mp)
+        murl = ""
+        if isinstance(mk, tuple) and _pg_is_image(mk[1]):
+            murl = (f"/ui/playground/kept/{_q(mp)}?v="
+                    f"{hashlib.sha1(bytes(mk[1])).hexdigest()[:12]}")
+        badge = ' <span class="badge ok">✓ mask</span>' if isinstance(mk, tuple) else ""
+        attrs = (f' data-mask-slot="{_esc(mp)}"' + (f' data-mask-src="{murl}"' if murl else "")
+                 + " data-live-skip")
+        b = 'type="button" class="btn secondary sm"'
+        tools = (f'<div class="pg-mask-tools" hidden>'
+                 f'<label class="muted">brush <input type="range" min="4" max="300" value="48" '
+                 f'data-pg-brush></label>'
+                 f'<button {b} data-pg-tool="paint" aria-pressed="true">Paint</button>'
+                 f'<button {b} data-pg-tool="erase" aria-pressed="false">Erase</button>'
+                 f'<button {b} data-pg-mclear>Clear</button>'
+                 f'<button {b} data-pg-minvert>Invert</button>'
+                 f'<label class="btn secondary sm pg-up">Mask file<input type="file" '
+                 f'name="img__{_esc(mp)}" accept="image/png"></label>'
+                 '<span class="muted">red = change</span></div>')
+        hidden = (f'<textarea name="maskdata__{_esc(mp)}" hidden></textarea>'
+                  f'<input type="hidden" name="clear__{_esc(mp)}" value="on" disabled>')
+        return badge, attrs, tools, '<canvas class="pg-mask-cv" hidden></canvas>', hidden
+
     def img_card(param: str, label: str, accept: str, note: str, src: str = "") -> str:
         # One card per image slot (see .pg-card). `src` = the stash key that fills it
         # (_pg_slot_sources) — its picture is the preview, i.e. exactly what is sent.
@@ -10102,16 +10247,20 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
             srcline = (_esc(kept_t[0]) + (f" · from {_esc(src)}" if src != param else ""))
         else:
             status, srcline = note, ""
-        return (f'<div class="pg-card" data-k="img-{_esc(param)}" data-slot="{_esc(param)}">'
-                f'<div class="pg-card-h"><h3 class="pg-card-t">{_esc(label)}</h3>{status}</div>'
-                f'<div class="pg-card-prevbox">{prev}</div>'
+        mbadge = mattrs = mtools = mcanvas = mhidden = mbtn = ""
+        if param in mask_of:
+            mbadge, mattrs, mtools, mcanvas, mhidden = mask_parts(mask_of[param])
+            mbtn = '<button type="button" class="btn secondary sm" data-pg-mask>✏ Mask</button>'
+        return (f'<div class="pg-card" data-k="img-{_esc(param)}" data-slot="{_esc(param)}"{mattrs}>'
+                f'<div class="pg-card-h"><h3 class="pg-card-t">{_esc(label)}</h3>{status}{mbadge}</div>'
+                f'<div class="pg-card-prevbox">{prev}{mcanvas}</div>'
                 '<div class="pg-card-acts">'
                 f'<label class="btn secondary sm pg-up">Upload<input type="file" '
                 f'name="img__{_esc(param)}" accept="{_esc(accept)}"></label>'
-                f'{hist(param, "image")}'
+                f'{hist(param, "image")}{mbtn}'
                 '<button type="button" class="btn secondary sm" data-pg-remove>✕ Remove</button>'
-                f'<input type="hidden" name="clear__{_esc(param)}" value="on" disabled></div>'
-                f'<div class="pg-card-src muted">{srcline}</div></div>')
+                f'<input type="hidden" name="clear__{_esc(param)}" value="on" disabled>{mhidden}</div>'
+                f'{mtools}<div class="pg-card-src muted">{srcline}</div></div>')
     # Keep the grouped select as the form value; enhance it with an inline search picker.
     groups = {}
     for row in aliases:
@@ -10165,6 +10314,8 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
             rows += _field(x["name"], f'<input type="file" name="file__{_esc(x["name"])}" '
                                       f'accept="{_esc(acc)}"> {hist(x["name"], "file")}{extra}')
         for i in images:
+            if i["name"] in pairs:
+                continue                          # a mask is painted on its image's card
             note = ('<span class="muted">required</span>' if i["required"] else
                     '<span class="muted">optional · empty → not sent</span>')
             rows += img_card(i["name"], i["name"], "image/png,image/jpeg", note,
@@ -10196,6 +10347,8 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
         mapping = {}                       # skip the workflow-driven loop below
     for p, m in mapping.items():
         label = (m or {}).get("label") or p
+        if p in imgset and p in pairs:
+            continue                              # a mask is painted on its image's card
         if p in imgset:
             emode = adapters.slot_empty_mode(m)
             note = ('<span class="muted">required — no placeholder</span>' if emode == "required" else
@@ -10295,7 +10448,7 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
             + rows
             + '<p class="hint">Uses <code>POST /v1/generations</code>; results update here. '
               'Catalog models need no alias. Reference uploads are kept for the next generation.</p></form>'
-            + pg_switch_js + _PG_MODEL_JS + _PG_HIST_JS + _PG_CARD_JS)
+            + pg_switch_js + _PG_MODEL_JS + _PG_HIST_JS + _PG_CARD_JS + _PG_MASK_JS)
 
 
 def _playground_guide(model: str, cand: Optional[dict] = None) -> tuple[str, str]:
@@ -10609,6 +10762,28 @@ async def generate(request: Request):
                 return _err(f"job {jid} #{rest.partition(':')[2]} is no longer available — "
                             f"its files were deleted (job TTL)")
             stash[p] = got
+    # The brush's mask (a PNG data URL, white = change) — a readable PNG or nothing.
+    for k in [k for k in f if k.startswith("maskdata__")]:
+        raw = str(f.get(k) or "").strip()
+        if not raw:
+            continue
+        p = k[len("maskdata__"):]
+        mt = re.match(r"data:image/png;base64,(.*)$", raw, re.S)
+        try:
+            data = base64.b64decode(mt.group(1), validate=True) if mt else b""
+        except (ValueError, TypeError):
+            data = b""
+        if not _pg_is_image(data):
+            return _err(f"the painted mask for `{p}` is not a readable PNG — paint it again", 400)
+        stash[p] = ("mask.png", data)
+    # Role keys: the source image and the mask of a mask edit, kept apart from slot
+    # names so a model switch can put them by ROLE (see _pg_slot_sources).
+    for mp, sp in _pg_mask_pairs(cand).items():
+        for role, key in (("@mask", mp), ("@source", sp)):
+            if key in stash:
+                stash[role] = stash[key]
+            elif f.get(f"clear__{key}") is not None:
+                stash.pop(role, None)
     if cand is not None:
         images = {p: v for p, v in stash.items() if p in slots}
         files = {p: v for p, v in stash.items() if p in fset}
@@ -10617,7 +10792,8 @@ async def generate(request: Request):
         # as images and let downstream ignore extras — EXCEPT a file-ish param. A mesh
         # left in the stash by another alias must never ride as an image; the alias
         # cannot consume it either way, and `images` means images.
-        images = {p: v for p, v in stash.items() if not adapters.is_file_param(p, None)}
+        images = {p: v for p, v in stash.items()
+                  if not p.startswith("@") and not adapters.is_file_param(p, None)}
         files = {}
     # A REAL API call through POST /v1/generations (reference images as the API's
     # per-field base64 `images` dict, meshes as `files` data-URIs) — the playground

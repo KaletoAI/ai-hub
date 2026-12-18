@@ -56,5 +56,83 @@ class ImageCards(_GenerateHarness):
         self.assertNotIn("max-width:480px", rule)
 
 
+def _mask_alias():
+    wf = {"1": {"class_type": "LoadImage", "inputs": {"image": "x.png"}},
+          "2": {"class_type": "LoadImage", "inputs": {"image": "x.png"}},
+          "3": {"class_type": "LoadImage", "inputs": {"image": "x.png"}}}
+    return [{"backend": "comfy-a", "task": "img2img", "workflow_json": wf,
+             "mapping": {"image": {"node": "1", "field": "image", "label": "reference image 1"},
+                         "image_2": {"node": "3", "field": "image", "label": "reference image 2"},
+                         "mask": {"node": "2", "field": "image", "label": "mask",
+                                  "role": "mask", "mask_for": "image"}}}]
+
+
+def _png_bytes(w=4, h=4, color=(255, 255, 255)):
+    import io
+    from PIL import Image
+    b = io.BytesIO()
+    Image.new("RGB", (w, h), color).save(b, "PNG")
+    return b.getvalue()
+
+
+class MaskBrush(_GenerateHarness):
+    def setUp(self):
+        super().setUp()
+        import store
+        store.upsert("inpaint", _mask_alias())
+        store.upsert("pair", _img_alias("image1", "image2"))
+
+    def _html(self, model, kept=None):
+        import store
+        return _form(store.get(model)[0], kept=kept, vals={"model": model})
+
+    def test_mask_button_only_for_mask_alias(self):
+        html = self._html("inpaint")
+        src = html[html.index('data-slot="image"'):html.index('data-slot="image_2"')]
+        self.assertIn("data-pg-mask>✏ Mask</button>", src)
+        self.assertIn('name="maskdata__mask"', src)
+        self.assertIn('data-mask-slot="mask"', src)
+        self.assertNotIn("data-pg-mask>", self._html("pair"))
+
+    def test_mask_slot_has_no_card_of_its_own(self):
+        self.assertNotIn('data-slot="mask"', self._html("inpaint"))
+
+    def test_card_live_skip(self):
+        html = self._html("inpaint")
+        self.assertRegex(html, r'<div class="pg-card"[^>]*data-slot="image"[^>]*data-live-skip')
+
+    def test_kept_mask_shown(self):
+        html = self._html("inpaint", kept={"image": ("a.png", _png_bytes()),
+                                           "mask": ("mask.png", _png_bytes())})
+        self.assertIn('data-mask-src="/ui/playground/kept/mask?v=', html)
+        self.assertIn("✓ mask", html)
+
+    def test_maskdata_stashed(self):
+        import base64
+        m = _png_bytes()
+        self._post([("model", "inpaint"), ("img__image", _png_bytes(8, 8, (9, 9, 9)), "s.png"),
+                    ("maskdata__mask", "data:image/png;base64," + base64.b64encode(m).decode())])
+        self.assertEqual(base64.b64decode(self.sent["images"]["mask"]), m)
+        self.assertEqual(admin._pg_images["default"]["@mask"][1], m)
+        self.assertNotIn("@mask", self.sent["images"])
+        self.assertNotIn("@source", self.sent["images"])
+
+    def test_maskdata_garbage_refused(self):
+        r = self._post([("model", "inpaint"), ("img__image", _png_bytes(), "s.png"),
+                        ("maskdata__mask", "data:image/png;base64,!!!!")])
+        self.assertEqual(self.sent, {})                        # no API call
+        self.assertIn("mask", r.body.decode())
+        self.assertIn("Error 400", r.body.decode())
+
+    def test_mask_js_included_once(self):
+        self.assertEqual(self._html("inpaint").count("window.gwPgMask=1"), 1)
+
+    def test_remove_on_source_also_clears_mask(self):
+        html = self._html("inpaint", kept={"image": ("a.png", _png_bytes()),
+                                           "mask": ("mask.png", _png_bytes())})
+        src = html[html.index('data-slot="image"'):html.index('data-slot="image_2"')]
+        self.assertIn('name="clear__mask"', src)
+
+
 if __name__ == "__main__":
     unittest.main()
