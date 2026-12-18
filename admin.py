@@ -425,6 +425,9 @@ code{background:var(--hover);padding:2px 6px;border-radius:4px;font-size:12px}
 .box{padding:7px 10px;background:var(--input);border:1px solid var(--line);border-radius:8px;color:var(--text-2)}
 img.result,video.result{max-width:512px;border:1px solid var(--line-2);border-radius:8px;margin:8px 0}
 audio.result{width:512px;max-width:100%;margin:8px 0}
+.txtres{margin:10px 0;max-width:720px}
+.txtres-h{margin-bottom:4px}
+pre.txtres-body{white-space:pre-wrap;word-break:break-word;background:var(--input);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:0;max-height:50vh;overflow:auto;font:13px/1.5 system-ui,sans-serif;color:var(--text-hi);user-select:text}
 pre.err{white-space:pre-wrap;word-break:break-word;background:#1a1113;border:1px solid #5a2a2a;color:#f0b6b6;border-radius:8px;padding:12px 14px;margin:8px 0;max-height:340px;overflow:auto;font:12px/1.5 ui-monospace,monospace;user-select:text}
 .cols{display:flex;gap:0;align-items:stretch;height:100%}
 .col{flex:1;min-width:0;container-type:inline-size}
@@ -10585,11 +10588,17 @@ def _job_result_html(job_id: str, job: Optional[dict]):
     if st == "failed":
         return (f"<h2>Result</h2><p class='bad'>✗ failed · job {_esc(job_id)}</p>"
                 f"<pre class='err'>{_esc(job.get('error'))}</pre>"), None
-    cells = []
+    cells, texts = [], []
     base = f"/ui/playground/result/{_esc(job_id)}/"
     tex_url = _fbx_tex_url(job.get("results", []), base)
     for r in job.get("results", []):
         src = f"{base}{r['n']}"
+        if _is_text_result(r):                            # readable, below the pictures
+            name = r.get("name") or ""
+            rp = jobs.result_path(job_id, r["n"])
+            texts.append(_text_result_html(rp[0] if rp else None, src, name or f"artifact {r['n']}",
+                                           f' download="{_esc(name)}"' if name else " download"))
+            continue
         rp = jobs.result_path(job_id, r["n"]) if os.path.splitext(r.get("name") or "")[1].lower() == ".ply" else None
         if _is_splat_ply(r, rp[0] if rp else None):  # 3DGS PLY → splat viewer (hoisted module)
             name = r.get("name") or ""
@@ -10615,7 +10624,7 @@ def _job_result_html(job_id: str, job: Optional[dict]):
                       title="use this picture as the next source and paint a new mask")
                       + "</div>")
         cells.append(f"<div>{_media_tag(src, r.get('mime'), r.get('kind'), cls='result', autoplay=True, glb_stats=st, name=r.get('name') or '')}{extra}</div>")
-    imgs = "".join(cells)
+    imgs = "".join(cells) + "".join(texts)
     meta = job.get("meta") or {}
     tags = ""
     if meta.get("rig"):
@@ -11736,6 +11745,34 @@ def _bvh_cell(src: str, label: str, dl: str, box: str) -> str:
             f"<div>{_dl_card(src, label, dl=dl, compact=True)}</div></div>")
 
 
+_TXT_SHOW_MAX = 64 * 1024          # shown inline; the download card has the rest
+
+
+def _is_text_result(r: dict) -> bool:
+    return (r.get("mime") or "").lower().startswith("text/")
+
+
+def _text_result_html(path: Optional[str], src: str, label: str, dl: str) -> str:
+    """A text artifact (the prompt a magic-prompt node used, a .txt sidecar) as a READABLE
+    block, full width under the pictures — a download card hid which prompt drew them.
+    Read capped (_TXT_SHOW_MAX); an unreadable file is just the download card."""
+    text, cut = None, False
+    try:
+        with open(path or "", "rb") as fh:
+            raw = fh.read(_TXT_SHOW_MAX + 1)
+        cut = len(raw) > _TXT_SHOW_MAX
+        text = raw[:_TXT_SHOW_MAX].decode("utf-8", "replace")
+    except OSError:
+        pass
+    card = _dl_card(src, label, dl=dl, compact=True)
+    if text is None:
+        return f"<div>{card}</div>"
+    note = (f"<div class='muted' style='font-size:12px'>first {_TXT_SHOW_MAX // 1024} KB shown"
+            f" — download for the rest</div>" if cut else "")
+    return (f'<div class="txtres"><div class="txtres-h">{card}</div>'
+            f'<pre class="txtres-body">{_esc(text.strip())}</pre>{note}</div>')
+
+
 def _job_thumbs(jid: str, kind: str, entries: list) -> str:
     """Gallery of artifact thumbnails (kind = 'input'|'result'). Images link to the
     full file; video/audio play inline; GLB → <model-viewer>; FBX → a three.js 3D
@@ -11753,14 +11790,17 @@ def _job_thumbs(jid: str, kind: str, entries: list) -> str:
     style = "max-width:260px;max-height:260px;border:1px solid #313a46;border-radius:8px"
     box3d = "width:720px;max-width:100%;height:640px"
     tex_url = _fbx_tex_url(entries, base)
-    cells = ""
+    cells = texts = ""
     for r in entries:
         src = f"{base}{r['n']}"
         m, mk = (r.get("mime") or "").lower(), (r.get("kind") or "").lower()
         name = r.get("name") or ""
         dl = f' download="{_esc(name)}"' if name else " download"
         label = name or f"artifact {r['n']}"
-        if mk in ("video", "audio") or m.startswith("video/") or m.startswith("audio/"):
+        if _is_text_result(r):                            # readable, below the pictures
+            rp = jobs.result_path(jid, r["n"]) if kind == "result" else jobs.input_path(jid, r["n"])
+            texts += _text_result_html(rp[0] if rp else None, src, label, dl)
+        elif mk in ("video", "audio") or m.startswith("video/") or m.startswith("audio/"):
             cells += f"<div>{_media_tag(src, r.get('mime'), r.get('kind'), style=style)}</div>"
         elif m in ("model/gltf-binary", "model/gltf+json"):   # GLB → <model-viewer> + download
             st = None
@@ -11797,7 +11837,7 @@ def _job_thumbs(jid: str, kind: str, entries: list) -> str:
                           f"{dims[0]} × {dims[1]} px</div></div>")
             else:
                 cells += img
-    return f"<div style='display:flex;gap:10px;flex-wrap:wrap;margin:8px 0'>{cells}</div>"
+    return f"<div style='display:flex;gap:10px;flex-wrap:wrap;margin:8px 0'>{cells}</div>{texts}"
 
 
 _IMG_DIMS: dict = {}         # (path, size, mtime) → (w, h) | None — results never change
