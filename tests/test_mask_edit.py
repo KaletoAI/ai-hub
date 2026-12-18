@@ -60,7 +60,7 @@ class Conventions(unittest.TestCase):
     def test_convention_table(self):
         self.assertEqual(maskedit.convention("wiro", "openai/gpt-image-2"), "alpha")
         self.assertEqual(maskedit.convention("wiro", "ideogram/v4-6-advanced"), "white")
-        self.assertIsNone(maskedit.convention("wiro", "openai/gpt-image-2-6-flare"))
+        self.assertIsNone(maskedit.convention("wiro", "openai/gpt-image-2-6-flare-custom"))
         self.assertIsNone(maskedit.convention("lulabs", "qwen-image-edit"))
 
 
@@ -120,7 +120,7 @@ class MaskRoleSchema(unittest.TestCase):
 
     def test_wiro_unknown_mask(self):
         import adapters
-        cand = _wiro_cand("openai/gpt-image-2-6-flare")
+        cand = _wiro_cand("openai/gpt-image-2-6-flare-custom")
         _, images, _ = adapters.public_fields(cand)
         self.assertNotIn("role", next(i for i in images if i["name"] == "input_image_mask"))
         self.assertEqual(adapters.mask_slots(cand), {})
@@ -235,6 +235,18 @@ class MaskDispatch(unittest.TestCase):
             self.assertEqual(created, [])
         finally:
             main._gen_pick, main.jobs.create = orig_pick, orig_create
+
+
+class VerifiedGptVariants(unittest.TestCase):
+    """gpt-image-2-5/-2-6 flare+sunburst: alpha, verified 2026-12-18 (cactus landed in
+    the transparent bottom-right floor patch). Without the entry they are offered as
+    plain image slots — with a WRONG one they edit the opposite area."""
+
+    def test_variants_alpha(self):
+        import maskedit
+        for v in ("2-5-flare", "2-5-sunburst", "2-6-flare", "2-6-sunburst"):
+            self.assertEqual(maskedit.MASK_CONVENTIONS.get(f"wiro:openai/gpt-image-{v}"), "alpha", v)
+        self.assertNotIn("wiro:openai/gpt-image-2-custom", maskedit.MASK_CONVENTIONS)
 
 
 class ExifSize(unittest.TestCase):

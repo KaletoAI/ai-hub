@@ -51,7 +51,8 @@ a `LoadImageMask` loader defaults to the alpha channel, so an opaque black/white
 is an EMPTY mask — the job succeeds and changes nothing; and a cloud model's convention
 is not in its slot name: measured 2026-12-18 with the mask on an untypical spot (a
 cactus on the floor), Ideogram 4.6 advanced, nano-banana-3-advanced, pruna
-p-image-2-advanced and moss-anypaint read white = change, gpt-image-2 needs alpha
+p-image-2-advanced and moss-anypaint read white = change, gpt-image-2 (and its -2-5/-2-6
+flare/sunburst variants; the -custom ones are unverified) needs alpha
 (transparent = change) and returned a black frame for an opaque mask. A model with a
 mask slot but no table entry is offered as a plain image slot, never guessed. Local
 inpaint workflows read the mask via `LoadImage` + `ImageToMask(red)` and edit a

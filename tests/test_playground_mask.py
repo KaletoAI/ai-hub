@@ -146,7 +146,7 @@ class EditMode(_GenerateHarness):
         store.upsert("inpaint", _mask_alias())
         from tests.test_mask_edit import _wiro_cand
         self.g2 = _wiro_cand("openai/gpt-image-2")
-        self.flare = _wiro_cand("openai/gpt-image-2-6-flare")
+        self.flare = _wiro_cand("openai/gpt-image-2-6-flare-custom")
 
     def test_edit_filter(self):
         rows = [{"id": "inpaint", "name": "inpaint", "group": "Aliases"},

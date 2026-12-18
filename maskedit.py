@@ -26,6 +26,10 @@ MASK_CONVENTIONS = {
     "wiro:ideogram/v4-6-advanced": "white",
     "wiro:google/nano-banana-3-advanced": "white",
     "wiro:openai/gpt-image-2": "alpha",
+    "wiro:openai/gpt-image-2-5-flare": "alpha",
+    "wiro:openai/gpt-image-2-5-sunburst": "alpha",
+    "wiro:openai/gpt-image-2-6-flare": "alpha",
+    "wiro:openai/gpt-image-2-6-sunburst": "alpha",
     "wiro:pruna/p-image-2-advanced": "white",
     "wiro:yijunwang2/moss-anypaint": "white",
 }
