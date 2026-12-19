@@ -83,8 +83,11 @@ is sent as a black/white picture and the job "succeeds". `edit=1` narrows the mo
 list to `_pg_edit_rows` (non-empty `mask_slots`); beside Generate the selected
 model's price, or "price unknown" for a cloud model without one. "↻ Continue editing"
 (`pg_continue`, POST, under image results only) puts the result into `@source` and the
-job alias' source slot and DROPS `@mask` and the mask slot — the kept mask was painted
-for the old picture; a pruned artifact is a 404 with the stash untouched.
+job alias' source slot, and sets `@mask` + the mask slot to the mask THIS result was
+made with — read from the job's stored inputs (`jobs.input_path`), never the kept one
+(a job opened from the list would get another picture's mask); a job without a mask
+input leaves none (Kai 2026-12-19: continuing means the same spot again; the server
+sizes a mask to its source). A pruned artifact is a 404 with the stash untouched.
 `tests/test_playground_mask.py`.
 
 ### `adapters.py`

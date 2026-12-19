@@ -12460,9 +12460,12 @@ async def job_to_playground(job_id: str, request: Request):
 
 async def pg_continue(job_id: str, n: int, request: Request):
     """"↻ Continue editing" under an image result: the result becomes the next SOURCE
-    (`@source` and the source slot of the job's alias) and the kept mask is dropped —
-    it was painted for the old picture. Then the playground opens in edit mode with the
-    job's params. A pruned artifact is a 404 and the stash stays as it was."""
+    (`@source` and the source slot of the job's alias) and the MASK is the one this
+    result was made with — read from the job's stored inputs, never whatever is kept
+    (a job opened from the list would get another picture's mask); a job without a mask
+    input leaves none. The server sizes a mask to its source, so a result of another
+    size still fits. Then the playground opens in edit mode with the job's params. A
+    pruned artifact is a 404 and the stash stays as it was."""
     job = jobs.get(job_id)
     rp = jobs.result_path(job_id, n) if job else None
     if rp is None:
@@ -12473,17 +12476,31 @@ async def pg_continue(job_id: str, n: int, request: Request):
         raise HTTPException(404, "this result is gone — nothing changed")
     if not _pg_is_image(data):
         raise HTTPException(404, "this result is not an image — nothing changed")
-    q, _ = _job_pg_query(job)
+    q, ext2param = _job_pg_query(job)
     q["edit"] = "1"
-    stash = _pg_images.setdefault(_session_user(request) or "default", {})
-    stash.pop("@mask", None)
-    stash["@source"] = ("result.png", data)
     # _media_candidate, not store.get: a catalog model (most mask-capable cloud models)
     # is not in the store, and its kept mask would stay for the new picture.
     cand = _media_candidate(job.get("alias", ""))
-    for mp, sp in _pg_mask_pairs(cand).items():
+    pairs = _pg_mask_pairs(cand)
+    own = {}                                            # mask param → the job's own mask
+    for r in (job.get("meta") or {}).get("input_images", []):
+        p = ext2param.get(r.get("slot"), r.get("slot"))
+        ip = jobs.input_path(job_id, r.get("n")) if p in pairs else None
+        if ip:
+            try:
+                m = await asyncio.to_thread(_read_bytes, ip[0])
+            except OSError:
+                continue
+            if _pg_is_image(m):
+                own[p] = ("mask.png", m)
+    stash = _pg_images.setdefault(_session_user(request) or "default", {})
+    stash.pop("@mask", None)
+    stash["@source"] = ("result.png", data)
+    for mp, sp in pairs.items():
         stash.pop(mp, None)
         stash[sp] = ("result.png", data)
+        if mp in own:
+            stash[mp] = stash["@mask"] = own[mp]
     if (await _form(request)).get("ret") == "m":         # Continue editing on the phone
         import mobile
         sub = {k[len("p__"):]: v for k, v in q.items() if k.startswith("p__")}

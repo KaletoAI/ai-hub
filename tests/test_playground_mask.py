@@ -194,8 +194,11 @@ class EditMode(_GenerateHarness):
 
 
 class ContinueEditing(_GenerateHarness):
-    """"↻ Continue editing": the result becomes the next source and the old mask goes —
-    a kept mask was painted for the OLD picture and would edit the wrong spot."""
+    """"↻ Continue editing": the result becomes the next source, and the mask is the one
+    THIS result was made with (read from the job's stored inputs) — Kai 2026-12-19: going
+    on with the same spot is the point of continuing. Not whatever mask happens to be
+    kept: a job opened from the list would get another picture's mask. A job without a
+    mask input leaves none."""
 
     def setUp(self):
         super().setUp()
@@ -211,6 +214,16 @@ class ContinueEditing(_GenerateHarness):
 
     def _go(self, n=0):
         return asyncio.run(admin.pg_continue(self.jid, n, FakeGenRequest([])))
+
+    def test_continue_keeps_the_jobs_own_mask(self):
+        own = _png_bytes(8, 8, (255, 255, 255))
+        jobs.set_inputs(self.jid, {"prompt": "a red hat"},
+                        [("image", _png_bytes()), ("mask", own)])
+        self._go()
+        st = admin._pg_images["default"]
+        self.assertEqual(st["mask"][1], own)          # not the kept (other) mask
+        self.assertEqual(st["@mask"][1], own)
+        self.assertEqual(st["image"][1], self.res)
 
     def test_continue_sets_source_clears_mask(self):
         r = self._go()
