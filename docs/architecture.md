@@ -293,7 +293,16 @@ image fills which slot is ONE rule, `admin._pg_slot_sources`, shared by the form
 kept images in stash order. `generate()` turns such a carried entry into the slot's own
 (or drops it on "clear"), and "✓ kept" shows a thumbnail of exactly that entry
 (`/ui/playground/kept/<key>?v=<hash>`) — before, nothing on the page said which picture
-was kept (`test_playground_files.SendToPlaygroundImages`). The playground renders such a drawn
+was kept (`test_playground_files.SendToPlaygroundImages`). A model SWITCH (`pgSwitch`
+sends `from=<old model>`, read off the model select's `data-from`) keeps a field only
+when the user changed it away from the OLD model's default, and never a model-bound one
+(`admin._PG_MODEL_BOUND`: steps, cfg/guidance, sampler/scheduler, LoRA + strength,
+use_magic_prompt, megapixels, `value_*`, `*_tokens`; `admin._pg_switch_vals`): the fields
+are prefilled with the old alias's defaults, so an untouched Turbo "steps 8" became the
+next model's steps, a Flux LoRA went into a Qwen workflow and Qwen's
+use_magic_prompt=false switched Ideogram's magic prompt off (`test_pg_switch_carry`).
+Without `from` (Send to Playground, the post-Generate redirect) every value lands.
+The playground renders such a drawn
 param (`admin._drawn_param`) BLANK — `_alias_defaults` skips it — because it sends
 every filled field: prefilled with the workflow's value, every playground run used
 that one seed while the API drew a fresh one (`DrawnFieldsStayBlank`);

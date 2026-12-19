@@ -9797,6 +9797,65 @@ def _alias_defaults(cand: dict) -> dict:
     return out
 
 
+# Model switch in the Media Playground (pgSwitch sends ?from=<old model>): a field only
+# rides along when the user changed it away from the OLD model's default, and a
+# model-bound field never does — an untouched Turbo "steps 8", a Flux LoRA in a Qwen
+# workflow or Ideogram's magic prompt switched off by Qwen's default all failed
+# silently. tests/test_pg_switch_carry.py.
+_PG_MODEL_BOUND = re.compile(
+    r"^(?:.*steps?|.*cfg.*|guidance.*|.*_guidance|sampler.*|scheduler.*|denoise|shift"
+    r"|lora_.*|strength(?:_.*)?|use_magic_prompt|use_prompt_upsampler|.*megapixels"
+    r"|resolution|value(?:_\d+)?|.*_tokens)$")
+
+
+def _pg_carries(param: str, value: str, old_default) -> bool:
+    """Does a switch keep `value` for `param`? Never for a model-bound field; else
+    only when it differs from the old model's default (blank never rides)."""
+    if value == "" or _PG_MODEL_BOUND.match(param):
+        return False
+    if old_default is None or old_default == "":
+        return True
+    if isinstance(old_default, bool):
+        return (value.lower() in ("true", "1", "on")) != old_default
+    if isinstance(old_default, (int, float)):
+        try:
+            return float(value) != float(old_default)
+        except (TypeError, ValueError):
+            return True
+    return value != str(old_default)
+
+
+def _pg_param_defaults(cand: Optional[dict]) -> dict:
+    """{public param: default} of a candidate — workflow defaults, or a cloud alias's
+    field table."""
+    if not cand:
+        return {}
+    if adapters.cloud_kind(cand):
+        pf, _, _ = adapters.public_fields(cand)
+        return {x["name"]: x.get("default") for x in pf}
+    return _alias_defaults(cand)
+
+
+def _pg_switch_vals(qp, cand: Optional[dict], pnames: list, models: Optional[list] = None) -> dict:
+    """The form value per param: the URL's p__<param>, else the alias's default. After a
+    model switch (`from` names another model) only what _pg_carries keeps is taken
+    from the URL; without `from` (Send to Playground, the post-Generate redirect)
+    every value lands as before."""
+    defaults = _alias_defaults(cand) if cand else {}
+    frm, model = qp.get("from", ""), qp.get("model", "")
+    old = None
+    if frm and frm != model:
+        oc = _media_candidate(frm, models) if models else _media_candidate(frm)
+        old = _pg_param_defaults(oc)
+    out = {}
+    for p in pnames:
+        q = qp.get(f"p__{p}", "")
+        if old is not None and not _pg_carries(p, q, old.get(p)):
+            q = ""
+        out[p] = q if q != "" else ("" if defaults.get(p) is None else str(defaults[p]))
+    return out
+
+
 def _catalog_modality(row: dict) -> str:
     """A direct catalog row's media type (`images`/`image`, `video`, `3d`, `audio`, …)."""
     cand = row.get("candidate") or {}
@@ -10328,9 +10387,10 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
             opts += (f'<option value="{_esc(model_id)}"'
                      f'{" selected" if model_id == vals.get("model") else ""}>{_esc(label)}</option>')
         opts += "</optgroup>"
-    # Switching models carries same-named scalar controls, like prompt, across.
+    # Switching models carries same-named scalar controls the user changed (prompt, a
+    # chosen size) across; data-from names the model they were typed for (_pg_switch_vals).
     alias_select = (f'<div class="pg-model" data-pg-model data-live-skip>'
-                    f'<select name="model" onchange="pgSwitch(this)">{opts}</select></div>')
+                    f'<select name="model" data-from="{_esc(v("model"))}" onchange="pgSwitch(this)">{opts}</select></div>')
     # one input per MAPPED param of the selected alias (dynamic — mirrors the request
     # fields configured in Mapping, in drag-set order). Image-loader fields render as
     # file uploads (img__<param>, empty → 8×8 placeholder); scalars as p__<param>
@@ -10453,6 +10513,8 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
                     "if(f.elements.provider)q+='&provider='+encodeURIComponent(f.elements.provider.value);"
                     "if(f.elements.edit&&f.elements.edit.checked)q+='&edit=1';"
                     "if(sel.name!=='type')q+='&model='+encodeURIComponent(f.elements.model.value);"
+                    "var fr=f.elements.model&&f.elements.model.getAttribute&&f.elements.model.getAttribute('data-from');"
+                    "if(fr)q+='&from='+encodeURIComponent(fr);"
                     "f.querySelectorAll('[name^=\"p__\"]').forEach(function(el){"
                     "if(el.value!=='')q+='&'+encodeURIComponent(el.name)+'='+encodeURIComponent(el.value);});"
                     "location.href='/ui/playground?'+q;}</script>")
@@ -10695,9 +10757,7 @@ async def playground_page(request: Request):
         pnames = [x["name"] for x in _pf] + [x["name"] for x in _ff]
     else:
         pnames = list((cand.get("mapping") if cand else {}) or {})
-    for p in pnames:
-        q = qp.get(f"p__{p}", "")
-        vals[p] = q if q != "" else ("" if defaults.get(p) is None else str(defaults[p]))
+    vals.update(_pg_switch_vals(qp, cand, pnames, all_rows))
     if cand and adapters.cloud_kind(cand) in adapters.DYNAMIC_CATALOG_TYPES:
         # Model changes carry compatible controls only. Refused POSTs bypass this
         # GET normalization and still re-render exactly as typed.
