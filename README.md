@@ -1885,6 +1885,9 @@ Key mapping concepts:
   and the image slots; photos are shrunk to 2048 px in the browser, the mask is painted
   full-screen (one finger paints, two fingers zoom), results show one below the other
   with Continue editing. Same login, same jobs and kept uploads as the desktop console.
+  Installable as a web app ("Install app" / "Add to Home Screen"); Android Chrome
+  installs only from HTTPS, or over HTTP with the chrome://flags entry "Insecure
+  origins treated as secure" set to the hub's URL.
 - **Image input slots** (a `LoadImage` / `LoadImageMask` node) become file-upload
   request fields. The Aliases media editor picks one of three behaviours per slot for a
   request that sends no image:

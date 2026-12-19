@@ -2112,6 +2112,15 @@ per-user upload stash (`_pg_images`) on purpose. `mobile.py` imports `admin`, ne
   cannot decode the picked file, POSTs it to `/ui/m/convert` (writes nothing) and uses
   the JPEG for the preview, the mask editor and the upload — `test_mobile_heic.py`.
 
+- **Web app** (install to the home screen): `/m-app/manifest.webmanifest`,
+  `/m-app/icon-{180,192,512}.png` (drawn by PIL once, cached) and `/m-app/sw.js` live
+  OUTSIDE /ui — the browser fetches them without the session cookie, so behind the login
+  guard a locked gateway answered the redirect and the browser just offered no install,
+  silently. Scope `/ui/` (login, results, downloads stay in the app window), start
+  `/ui/m`; the worker widens its scope via `Service-Worker-Allowed` and never answers
+  a request itself. Android Chrome installs only from a secure origin: over plain HTTP
+  set chrome://flags "Insecure origins treated as secure" — `test_mobile_app.py`.
+
 ### Media statistics — the job store, not the call log
 
 A ComfyUI/cloud generation is a

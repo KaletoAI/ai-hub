@@ -9,6 +9,8 @@ Spec: docs/superpowers/specs/2026-12-19-mobile-media-design.md (local).
 import asyncio
 import hashlib
 import html
+import io
+import json
 import math
 import time
 from typing import Optional
@@ -165,10 +167,84 @@ def page(title: str, body: str, active: str, refresh: Optional[int] = None,
             f'<a class="m-desk" href="{desk}">Desktop</a></div>')
     return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
-            f'<title>{_esc(title)} · AI-Hub</title>'
+            f'<title>{_esc(title)} · AI-Hub</title>{APP_HEAD}'
             f'<style>{admin._CSS}{CSS}{EDITOR_CSS}</style></head><body>{head}'
             f'<main class="m-main"{live}>{body}</main>'
-            f'{scripts}{admin._CONFIRM_JS}{admin._LIVE_JS}</body></html>')
+            f'{scripts}{admin._CONFIRM_JS}{admin._LIVE_JS}{APP_JS}</body></html>')
+
+
+# ── Web app (install to the home screen) ───────────────────────────────────────
+# Manifest, icons and service worker live OUTSIDE /ui: the browser fetches them without
+# the session cookie, and a locked gateway answers /ui with the login redirect — no
+# "Install app" then, and no error anywhere. Scope /ui/ keeps login, results and
+# downloads inside the app window; it starts on the phone view.
+THEME = "#0f1115"
+APP_HEAD = ('<link rel="manifest" href="/m-app/manifest.webmanifest">'
+            f'<meta name="theme-color" content="{THEME}">'
+            '<meta name="mobile-web-app-capable" content="yes">'
+            '<meta name="apple-mobile-web-app-capable" content="yes">'
+            '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">'
+            '<meta name="apple-mobile-web-app-title" content="AI-Hub">'
+            '<link rel="apple-touch-icon" href="/m-app/icon-180.png">')
+APP_JS = ("<script>if('serviceWorker' in navigator){try{"
+          "navigator.serviceWorker.register('/m-app/sw.js',{scope:'/ui/'})"
+          "['catch'](function(){});}catch(e){}}</script>")
+ICON_SIZES = (180, 192, 512)
+MANIFEST = {
+    "name": "AI-Hub", "short_name": "AI-Hub", "id": "/ui/m",
+    "start_url": "/ui/m", "scope": "/ui/", "display": "standalone",
+    "orientation": "portrait", "background_color": THEME, "theme_color": THEME,
+    "icons": [{"src": f"/m-app/icon-{s}.png", "sizes": f"{s}x{s}", "type": "image/png",
+               "purpose": "any maskable"} for s in (192, 512)],
+}
+# Network only — the hub is live data; the worker exists so browsers treat it as an app.
+# It never answers a request itself (uploads, redirects and downloads stay untouched).
+SW_JS = ("self.addEventListener('install',function(){self.skipWaiting();});"
+         "self.addEventListener('activate',function(e){e.waitUntil(self.clients.claim());});"
+         "self.addEventListener('fetch',function(){});")   # no respondWith: the browser fetches as always
+_icons: dict = {}
+
+
+def _draw_icon(size: int) -> bytes:
+    """Blue→violet square (full bleed, so a maskable crop never shows an edge) with a
+    white sparkle inside the 60 % safe zone. Drawn 4× and scaled down (smooth edges)."""
+    from PIL import Image, ImageDraw
+    S = size * 4
+    top, bot = (37, 99, 235), (124, 58, 237)
+    im = Image.new("RGB", (S, S))
+    d = ImageDraw.Draw(im)
+    for y in range(S):
+        t = y / (S - 1)
+        d.line([(0, y), (S, y)], fill=tuple(round(a + (b - a) * t) for a, b in zip(top, bot)))
+
+    def star(cx, cy, r, w):
+        d.polygon([(cx, cy - r), (cx + w, cy - w), (cx + r, cy), (cx + w, cy + w),
+                   (cx, cy + r), (cx - w, cy + w), (cx - r, cy), (cx - w, cy - w)],
+                  fill=(255, 255, 255))
+    star(S * 0.46, S * 0.54, S * 0.26, S * 0.06)
+    star(S * 0.70, S * 0.30, S * 0.10, S * 0.025)
+    out = io.BytesIO()
+    im.resize((size, size), Image.LANCZOS).save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+
+async def app_manifest(request: Request):
+    return Response(json.dumps(MANIFEST), media_type="application/manifest+json",
+                    headers={"Cache-Control": "public, max-age=3600"})
+
+
+async def app_icon(size: int, request: Request):
+    if size not in ICON_SIZES:
+        return Response(status_code=404)
+    if size not in _icons:
+        _icons[size] = await asyncio.to_thread(_draw_icon, size)
+    return Response(_icons[size], media_type="image/png",
+                    headers={"Cache-Control": "public, max-age=86400"})
+
+
+async def app_sw(request: Request):
+    return Response(SW_JS, media_type="text/javascript",
+                    headers={"Service-Worker-Allowed": "/ui/", "Cache-Control": "no-cache"})
 
 
 # ── Create page ────────────────────────────────────────────────────────────────
@@ -685,6 +761,9 @@ def register(app) -> None:
     app.add_api_route("/ui/m/job/{job_id}", job_page, methods=["GET"])
     app.add_api_route("/ui/m/thumb/{job_id}", thumb, methods=["GET"])
     app.add_api_route("/ui/m/convert", convert, methods=["POST"])
+    app.add_api_route("/m-app/manifest.webmanifest", app_manifest, methods=["GET"])
+    app.add_api_route("/m-app/icon-{size}.png", app_icon, methods=["GET"])
+    app.add_api_route("/m-app/sw.js", app_sw, methods=["GET"])
 
 
 # Everything the Create page (and generate()'s mobile error render) puts after </main>.
