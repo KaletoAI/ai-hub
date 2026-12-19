@@ -2072,6 +2072,33 @@ onto a taken name saves the rest and says so (`&taken=`), and numbers go through
 (a decimal comma is accepted for money). Voice ship targets are checked on Save with
 main's own `parse_voice_target`/`_voice_dir_ok` (bound in). `test_ui_form_validation.py`.
 
+### `mobile.py`
+
+The phone view `/ui/m` (Create, Jobs, one job) — GET pages only; every write is an
+existing console POST. Generating posts to `/ui/playground/generate` and Continue
+editing to `/ui/playground/continue/{job}/{n}`, both with `ret=m`, so there is ONE
+generate/mask/stash path (`admin.generate`) and the phone and the desktop share the
+per-user upload stash (`_pg_images`) on purpose. `mobile.py` imports `admin`, never
+`main`; `admin` registers its routes with a late import.
+- Only the fields `mobile.fields` names are rendered (prompt, negative, seed, magic
+  prompt, size, image slots); anything else is never sent, so the alias default holds
+  (`test_mobile_fields`, `test_mobile_create`).
+- `ret=m` comes back to `/ui/m` carrying only those fields (`mobile.return_query`);
+  a refused submit re-renders the PHONE page as typed (`test_mobile_return`).
+- A phone inpaint whose mask source photo is filled sends no width/height/format —
+  the photo decides the size; a chip left on from text-to-image would resize the
+  masked edit (`test_mobile_return.test_inpaint_sends_no_format_text_to_image_does`).
+- Every kept upload is shown on its card with Remove: the stash is shared with the
+  desktop, and a hidden kept picture would ride along unseen
+  (`test_mobile_create.test_kept_upload_is_shown_and_removable`).
+- Photos are shrunk in the browser to longest side 2048 px (JPEG 0.92) before upload;
+  the mask is painted at that size. The full-screen editor lives outside `<main>` and
+  the form is `data-live-skip`, so a running job's live tick never wipes it
+  (`test_mobile_editor`); its mask is the desktop contract (black/white PNG, white =
+  alpha ≥ 128).
+- The desktop Playground and Media Jobs show "📱 Mobile view" only below 800 px
+  (`.m-only`).
+
 ### Media statistics — the job store, not the call log
 
 A ComfyUI/cloud generation is a

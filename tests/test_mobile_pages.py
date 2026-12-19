@@ -19,6 +19,14 @@ class MobilePages(_Fixture):
             self.assertIn('href="/ui/m/jobs"', r.text)
             self.assertIn(f'href="{desk}"', r.text)
 
+    def test_desktop_pages_link_to_phone_view(self):
+        """Only below 800 px (.m-only) — the desktop layout itself stays as it was."""
+        from tests.test_mobile_create import init_jobs
+        init_jobs(self)
+        self.assertRegex(self.c.get("/ui/playground?sub=media").text, r'class="m-only"[^>]*href="/ui/m"')
+        self.assertRegex(self.c.get("/ui/jobs?sub=media").text, r'class="m-only"[^>]*href="/ui/m/jobs"')
+        self.assertIn(".m-only{display:none}", admin._CSS)
+
     def test_locked_redirects_to_login_with_next(self):
         main.api_key = "k"
         r = self.c.get("/ui/m", follow_redirects=False)

@@ -600,7 +600,9 @@ table.ftbl td:last-child{width:1%;white-space:nowrap;text-align:right}
    header + subnav never scroll, see _SCROLL_JS); below 800 px the whole PAGE scrolls
    instead, the master-detail columns stack, a field's label sits above its control,
    and a wide table scrolls sideways inside itself instead of widening the page. */
+.m-only{display:none}
 @media (max-width:800px){
+.m-only{display:inline-flex;align-items:center;min-height:40px;padding:0 12px;margin:4px 0;border:1px solid var(--line-2);border-radius:7px;text-decoration:none}
 html,body{height:auto}
 body{overflow:visible;display:block}
 header{flex-wrap:wrap;padding:0 12px}
@@ -10550,7 +10552,7 @@ def _playground_form(aliases: list, vals: dict, cand: Optional[dict], oi: Option
         provider_field = _field("provider", _select("provider", popts, vals.get("provider", "")).replace(
             "<select ", '<select onchange="pgSwitch(this)" ', 1), short=True)
     return ('<form action="/ui/playground/generate" method="post" enctype="multipart/form-data">'
-            f'<div class="formbar"><h2>Media Playground</h2>{price_chip}{generate}</div>'
+            f'<div class="formbar"><h2>Media Playground</h2>{_M_LINK_PG}{price_chip}{generate}</div>'
             + _field("model type", category, short=True)
             + provider_field
             + _field("model", alias_select)
@@ -11546,6 +11548,11 @@ def _media_jobs_pager(user, before, rows) -> str:
     return f"<div class='pager'>{' · '.join(links)}</div>" if links else ""
 
 
+# The phone view (mobile.py, /ui/m): a link only a narrow screen shows (.m-only).
+_M_LINK_PG = '<a class="m-only" href="/ui/m">📱 Mobile view</a>'
+_M_LINK_JOBS = '<a class="m-only" href="/ui/m/jobs">📱 Mobile view</a>'
+
+
 async def _jobs_media_body(request: Request) -> tuple[str, Optional[int]]:
     """(body, refresh) — generation jobs (image/video/audio), newest first; excludes
     parked-chat / background-response rows, followed by the media requests that were
@@ -11564,7 +11571,7 @@ async def _jobs_media_body(request: Request) -> tuple[str, Optional[int]]:
         # Live too (the idle 15 s tick): the first job an API client starts must appear
         # without F5. _JOB_TICK rides along because the morph that brings the first
         # rows strips every <script> it inserts (the live-page invariant).
-        return ("<h2>Media Jobs</h2><p class='hint'>No generation jobs yet. Run one in the "
+        return ("<h2>Media Jobs</h2>" + _M_LINK_JOBS + "<p class='hint'>No generation jobs yet. Run one in the "
                 "<a href='/ui/playground?sub=media'>Media Playground</a>.</p>"
                 + refused + _JOB_TICK + _FILTER_JS, 15)
     scope, bar = _user_filter_bar("/ui/jobs?sub=media", user,
@@ -11581,7 +11588,7 @@ async def _jobs_media_body(request: Request) -> tuple[str, Optional[int]]:
     # rows are keyed (job-<id>), so a new job inserts one row instead of rewriting all.
     refresh = 5 if any(j["status"] in ("running", "queued") for j in rows) else 15
     head = (f"<h2>Media Jobs{scope} <span class='muted' style='font-weight:normal'>"
-            f"· {'older · ' if before else 'newest '}{len(rows)}</span></h2>{bar}")
+            f"· {'older · ' if before else 'newest '}{len(rows)}</span></h2>{_M_LINK_JOBS}{bar}")
     return (f"{head}{tbl}{_media_jobs_pager(user, before, rows)}{refused}{_JOB_TICK}{_FILTER_JS}",
             refresh)
 

@@ -1880,6 +1880,11 @@ Key mapping concepts:
   inpaint workflows read the mask via `LoadImage` + `ImageToMask(red)`. Cloud catalog
   models (`input_image_mask` / `mask_image`) carry the role only where their
   convention is verified (`maskedit.MASK_CONVENTIONS`); others stay plain image slots.
+- **Phone view** (`/ui/m`, linked as "📱 Mobile view" on narrow screens): Create and
+  Jobs for image models with only prompt, negative prompt, format, seed, magic prompt
+  and the image slots; photos are shrunk to 2048 px in the browser, the mask is painted
+  full-screen (one finger paints, two fingers zoom), results show one below the other
+  with Continue editing. Same login, same jobs and kept uploads as the desktop console.
 - **Image input slots** (a `LoadImage` / `LoadImageMask` node) become file-upload
   request fields. The Aliases media editor picks one of three behaviours per slot for a
   request that sends no image:
