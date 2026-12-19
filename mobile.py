@@ -330,6 +330,18 @@ document.addEventListener('click',function(e){
 });
 window.gwMSwitch=function(sel){
  var f=sel.form,q='model='+encodeURIComponent(f.elements.model.value);
+ // A picked photo or painted mask is not on the server yet: a plain link would drop it.
+ // Post the form instead (model = the old one, its slots); it reopens on the new one.
+ var fr0=sel.getAttribute('data-from')||'',pend=false,ins=f.querySelectorAll('input[type=file]'),i0;
+ for(i0=0;i0<ins.length;i0++)if(ins[i0].files&&ins[i0].files.length)pend=true;
+ ins=f.querySelectorAll('textarea[data-maskdata]');
+ for(i0=0;i0<ins.length;i0++)if(ins[i0].value)pend=true;
+ ins=f.querySelectorAll('input[data-clear],input[data-mclear]');
+ for(i0=0;i0<ins.length;i0++)if(!ins[i0].disabled)pend=true;
+ if(pend&&fr0){var h=document.createElement('input');h.type='hidden';h.name='switch_to';
+  h.value=f.elements.model.value;f.appendChild(h);f.elements.model.value=fr0;
+  var gb=f.querySelector('[data-gen]');if(gb){gb.disabled=true;gb.textContent='\u23f3 Switching\u2026';}
+  f.submit();return;}
  var fr=sel.getAttribute('data-from');if(fr)q+='&from='+encodeURIComponent(fr);
  if(f.elements.edit&&f.elements.edit.checked)q+='&edit=1';
  var xs=f.querySelectorAll('[name^="p__"]');

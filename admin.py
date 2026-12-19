@@ -10964,6 +10964,13 @@ async def generate(request: Request):
                 stash[role] = stash[key]
             elif f.get(f"clear__{key}") is not None:
                 stash.pop(role, None)
+    to = str(f.get("switch_to", "") or "").strip()
+    if mret and to:
+        # The phone's model switch with an unsent photo/mask: kept above like any upload,
+        # then the page reopens on the new model — nothing is generated.
+        q = {"model": to, "from": model, **({"edit": "1"} if f.get("edit") == "1" else {}),
+             **{f"p__{p}": v for p, v in submitted.items() if v.strip()}}
+        return RedirectResponse("/ui/m?" + urlencode(q), status_code=303)
     if cand is not None:
         images = {p: v for p, v in stash.items() if p in slots}
         files = {p: v for p, v in stash.items() if p in fset}

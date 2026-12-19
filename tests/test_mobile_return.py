@@ -59,6 +59,25 @@ class Return(_Fixture):
         loc = self.gen({"ret": "m"}).headers["location"]
         self.assertTrue(loc.endswith("#m-result"), loc)
 
+    def test_model_switch_keeps_a_new_photo(self):
+        """A photo picked (or a mask painted) and THEN another model chosen: the switch
+        was a plain link, so the not-yet-sent photo was gone. Now the switch posts the
+        form with `switch_to`; the photo and mask land in the kept uploads (same rules
+        as Generate) and the page reopens on the new model — nothing is generated."""
+        store.upsert("Other", [{**COMFY, "backend": "gpu", "task": "img2img"}])
+        mask = "data:image/png;base64," + __import__("base64").b64encode(PNG).decode()
+        r = self.gen({"ret": "m", "switch_to": "Other", "edit": "1", "maskdata__mask": mask},
+                     files={"img__image": ("s.png", PNG, "image/png")})
+        self.assertEqual(r.status_code, 303)
+        loc = r.headers["location"]
+        self.assertTrue(loc.startswith("/ui/m?model=Other&from=Inp"), loc)
+        self.assertIn("edit=1", loc)
+        self.assertIn("p__prompt=a+fox", loc)
+        self.assertEqual(self.sent, [])                    # no job
+        st = admin._pg_images["default"]
+        self.assertEqual(st["image"][1], PNG)
+        self.assertEqual(st["@mask"][1], PNG)
+
     def test_without_ret_stays_desktop(self):
         r = self.gen({})
         self.assertTrue(r.headers["location"].startswith("/ui/playground?"))

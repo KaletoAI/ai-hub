@@ -121,6 +121,9 @@ class Create(_Fixture):
         """Review 2: 25 full-size snapshots of a 2048² canvas are ~400 MB on a phone."""
         self.assertIn("8e7/(W*H*4)", mobile.EDITOR_JS)
 
+    def test_switch_posts_when_something_is_unsent(self):
+        self.assertIn("switch_to", mobile.SHRINK_JS)
+
     def test_generate_shows_it_is_sending(self):
         """Generate uploads the photo and waits for the job: with no feedback a tap looked
         ignored (and a second tap would start a second job)."""
