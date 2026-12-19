@@ -6,6 +6,7 @@ generate/mask/stash path (admin.generate). Imports admin, never main; admin
 registers the routes with a late import (mobile.register).
 Spec: docs/superpowers/specs/2026-12-19-mobile-media-design.md (local).
 """
+import hashlib
 import html
 import math
 from typing import Optional
@@ -15,6 +16,7 @@ from fastapi.responses import HTMLResponse
 
 import adapters
 import admin
+import jobs
 
 _esc = lambda s: html.escape(str(s if s is not None else ""), quote=True)
 
@@ -152,8 +154,248 @@ def page(title: str, body: str, active: str, refresh: Optional[int] = None,
             f'{scripts}{admin._CONFIRM_JS}{admin._LIVE_JS}</body></html>')
 
 
+# ── Create page ────────────────────────────────────────────────────────────────
+# Photo shrink (Kai 2026-12-19: longest side 2048 px, JPEG ~0.92, EXIF applied), the
+# card actions (Remove / new photo), the format chips and the model switch. ES5.
+SHRINK_JS = r"""<script>(function(){
+if(window.gwMCreate)return;window.gwMCreate=1;
+var MAX=2048;
+function card(el){while(el&&!(el.classList&&el.classList.contains('m-card')))el=el.parentNode;return el;}
+function setFile(inp,blob,name){
+ try{var dt=new DataTransfer();dt.items.add(new File([blob],name,{type:blob.type}));inp.files=dt.files;return true;}
+ catch(e){return false;}
+}
+function shown(c,url){
+ var im=c.querySelector('.m-prev img.m-src');im.src=url;im.hidden=false;
+ var cl=c.querySelector('input[data-clear]');if(cl)cl.disabled=true;
+ var st=c.querySelector('.m-st');if(st)st.textContent='new photo';
+ var e=document.createEvent('Event');e.initEvent('m-image',true,true);c.dispatchEvent(e);
+}
+function draw(src,w,h,done){
+ var s=Math.min(1,MAX/Math.max(w,h)),cw=Math.round(w*s),ch=Math.round(h*s);
+ var cv=document.createElement('canvas');cv.width=cw;cv.height=ch;
+ cv.getContext('2d').drawImage(src,0,0,cw,ch);cv.toBlob(function(b){done(b,cw,ch);},'image/jpeg',0.92);
+}
+document.addEventListener('change',function(e){
+ var inp=e.target;if(!inp||!inp.hasAttribute||!inp.hasAttribute('data-shrink'))return;
+ var f=inp.files&&inp.files[0],c=card(inp);if(!f||!c)return;
+ var url=URL.createObjectURL(f);
+ function fin(b,w,h){
+  if(b&&setFile(inp,b,(f.name||'photo').replace(/\.[^.]*$/,'')+'.jpg')){shown(c,URL.createObjectURL(b));c.setAttribute('data-w',w);c.setAttribute('data-h',h);}
+  else shown(c,url);
+ }
+ var img=new Image();
+ img.onload=function(){
+  var w=img.naturalWidth,h=img.naturalHeight;
+  if(Math.max(w,h)<=MAX&&f.type!=='image/heic'){c.setAttribute('data-w',w);c.setAttribute('data-h',h);shown(c,url);return;}
+  draw(img,w,h,fin);
+ };
+ img.onerror=function(){shown(c,url);};
+ img.src=url;
+});
+document.addEventListener('click',function(e){
+ var t=e.target;if(!t||!t.closest)return;
+ var rm=t.closest('[data-remove]');
+ if(rm){var c=card(rm),im=c.querySelector('.m-prev img.m-src'),mp=c.querySelector('img.m-mprev');
+  im.hidden=true;im.removeAttribute('src');if(mp){mp.hidden=true;}
+  var cl=c.querySelector('input[data-clear]');if(cl)cl.disabled=false;
+  var fi=c.querySelector('input[type=file]');if(fi)fi.value='';
+  var st=c.querySelector('.m-st');if(st)st.textContent='empty';
+  var ta=c.querySelector('textarea[data-maskdata]');if(ta)ta.value='';
+  var mc=c.querySelector('input[data-mclear]');if(mc)mc.disabled=false;
+  var e2=document.createEvent('Event');e2.initEvent('m-image',true,true);c.dispatchEvent(e2);return;}
+ var fmt=t.closest('input[data-fmt]');
+ if(fmt){var f=fmt.form,w=f.querySelector('input[data-fw]'),h=f.querySelector('input[data-fh]');
+  var v=fmt.value;if(!w||!h)return;
+  if(v===''){w.disabled=true;h.disabled=true;}else{var p=v.split('x');w.value=p[0];h.value=p[1];w.disabled=false;h.disabled=false;}}
+});
+window.gwMSwitch=function(sel){
+ var f=sel.form,q='model='+encodeURIComponent(f.elements.model.value);
+ var fr=sel.getAttribute('data-from');if(fr)q+='&from='+encodeURIComponent(fr);
+ if(f.elements.edit&&f.elements.edit.checked)q+='&edit=1';
+ var xs=f.querySelectorAll('[name^="p__"]');
+ for(var i=0;i<xs.length;i++){var x=xs[i];
+  if(x.disabled||x.value===''||(x.type==='hidden'&&x.hasAttribute('data-off')))continue;
+  if((x.type==='checkbox'||x.type==='radio')&&!x.checked)continue;
+  q+='&'+encodeURIComponent(x.name)+'='+encodeURIComponent(x.value);}
+ location.href='/ui/m?'+q;
+};
+})();</script>"""
+
+
+def _kept_url(stash: dict, key: str) -> str:
+    v = stash.get(key) if key else None
+    if isinstance(v, tuple) and admin._pg_is_image(v[1]):
+        return (f"/ui/playground/kept/{admin._q(key)}?v="
+                f"{hashlib.sha1(bytes(v[1])).hexdigest()[:12]}")
+    return ""
+
+
+def _card(slot: str, label: str, url: str, mask_slot: str = "", murl: str = "") -> str:
+    """One image slot: preview of exactly what is sent (the kept picture, or the new
+    photo), Choose photo (shrunk in the browser), Remove; a mask source also gets
+    Paint mask + the hidden mask fields the editor writes (same names as the desktop)."""
+    st = "kept" if url else "empty"
+    prev = (f'<img class="m-src" src="{_esc(url)}" alt="">' if url else '<img class="m-src" hidden alt="">')
+    mprev = ""
+    mfields = mbtn = ""
+    if mask_slot:
+        mprev = (f'<img class="m-mprev" src="{_esc(murl)}" alt="">' if murl else
+                 '<img class="m-mprev" hidden alt="">')
+        mbtn = (f'<button type="button" class="btn secondary m-btn" data-paint="{_esc(mask_slot)}">'
+                f'✏ Paint mask</button>')
+        mfields = (f'<textarea name="maskdata__{_esc(mask_slot)}" data-maskdata hidden></textarea>'
+                   f'<input type="hidden" name="clear__{_esc(mask_slot)}" value="on" data-mclear disabled>')
+    return (f'<div class="m-card" data-slot="{_esc(slot)}"'
+            f'{f" data-mask-slot={chr(34)}{_esc(mask_slot)}{chr(34)}" if mask_slot else ""}>'
+            f'<div class="m-card-h"><b>{_esc(label)}</b><span class="m-st muted">{st}</span></div>'
+            f'<div class="m-prev">{prev}{mprev}</div>'
+            f'<div class="m-row" style="margin-top:8px">'
+            f'<label class="btn secondary m-btn m-file">📷 Choose photo'
+            f'<input type="file" name="img__{_esc(slot)}" accept="image/*" data-shrink></label>'
+            f'{mbtn}<button type="button" class="btn secondary m-btn" data-remove>✕</button></div>'
+            f'<input type="hidden" name="clear__{_esc(slot)}" value="on" data-clear disabled>'
+            f'{mfields}</div>')
+
+
+def _model_select(rows: list, model: str) -> str:
+    opts = ""
+    for r in rows:
+        label = r.get("name") or r["id"]
+        if r.get("price_label"):
+            label += " · " + r["price_label"]
+        opts += (f'<option value="{_esc(r["id"])}"{" selected" if r["id"] == model else ""}>'
+                 f'{_esc(label)}</option>')
+    return (f'<select name="model" data-from="{_esc(model)}" onchange="gwMSwitch(this)">'
+            f'{opts}</select>')
+
+
+def result_html(job_id: str, job: Optional[dict], *, ret_query: str = "") -> tuple:
+    """(HTML, live seconds or None) of a job's result on the phone: pictures full width,
+    one below the other, each with Continue editing (POST, ret=m) and Download; text
+    results (the prompt) readable below."""
+    if not job:
+        return f"<p class='bad'>job {_esc(job_id)} not found</p>", None
+    st = job.get("status")
+    if st in ("queued", "running"):
+        return (f"<p>⏳ <b>Generating…</b> <span class='muted'>{_esc(st)} · "
+                f"{_esc(job.get('alias'))}</span></p>"), 2
+    if st == "failed":
+        return (f"<p class='bad'>✗ failed</p><pre class='err'>{_esc(job.get('error'))}</pre>"), None
+    cells, texts = [], []
+    for r in job.get("results", []):
+        src = f"/ui/playground/result/{admin._q(job_id)}/{r['n']}"
+        name = r.get("name") or ""
+        dl = f' download="{_esc(name)}"' if name else " download"
+        if admin._is_text_result(r):
+            rp = jobs.result_path(job_id, r["n"])
+            texts.append(admin._text_result_html(rp[0] if rp else None, src, name or f"artifact {r['n']}", dl))
+            continue
+        if (r.get("mime") or "").lower().startswith("image/"):
+            cells.append(
+                f'<div><img class="result" src="{src}" alt="">'
+                f'<div class="m-acts">'
+                f'<form method="post" action="/ui/playground/continue/{admin._q(job_id)}/{r["n"]}">'
+                f'<input type="hidden" name="ret" value="m">'
+                f'<button class="btn m-btn" style="width:100%">↻ Continue editing</button></form>'
+                f'<a class="btn secondary m-btn" href="{src}"{dl}>⬇ Download</a></div></div>')
+        else:
+            cells.append(f"<div>{admin._media_tag(src, r.get('mime'), r.get('kind'), cls='result', name=name)}</div>")
+    body = "".join(cells) + "".join(texts)
+    return (f"<div class='m-res'>{body or '<p class=muted>No artifacts.</p>'}</div>"), None
+
+
+def create_body(qp, user: str, status_msg: str = "") -> tuple:
+    """(body, live seconds) of /ui/m — also what generate() renders on a refused
+    mobile submit (with `status_msg`), so the typed prompt and kept photos survive."""
+    job_id = qp.get("job", "") or ""
+    job = jobs.get(job_id) if job_id else None
+    live = bool(job and job.get("status") in ("queued", "running"))
+    edit = qp.get("edit", "") == "1"
+    rows = admin._pg_model_rows("image", live)
+    if edit:
+        rows = admin._pg_edit_rows(rows)
+    model = qp.get("model", "") or ""
+    if not any(r["id"] == model for r in rows):
+        model = rows[0]["id"] if rows else ""
+    cand = admin._media_candidate(model, rows) if model else None
+    row = next((r for r in rows if r["id"] == model), None)
+    msg = f"<p class='bad'>{_esc(status_msg)}</p>" if status_msg else ""
+    if not cand:
+        return (msg + "<p class='hint'>No image models available"
+                + (" that edit with a mask" if edit else "") + ".</p>"), None
+    f = fields(cand)
+    vqp = dict(qp)
+    vqp["model"] = model
+    vals = admin._pg_switch_vals(vqp, cand, visible_params(cand), rows)
+    stash = admin._pg_images.get(user, {})
+    pairs = f["pairs"]
+    src_of_mask = {s: m for m, s in pairs.items()}
+    srcmap = admin._pg_slot_sources(stash, f["slots"] + list(pairs), pairs)
+    price = admin._media_price_long((row or {}).get("price")) if row else ""
+    h = (f'{msg}<form method="post" action="/ui/playground/generate" enctype="multipart/form-data" '
+         f'data-live-skip>'
+         f'<input type="hidden" name="ret" value="m"><input type="hidden" name="type" value="image">'
+         f'<label class="m-l">Model</label>{_model_select(rows, model)}'
+         f'<label class="ckbox" style="margin-top:8px"><input type="checkbox" name="edit" value="1"'
+         f'{" checked" if edit else ""} onchange="gwMSwitch(this.form.elements.model)"> '
+         f'only models that edit with a mask</label>'
+         + (f"<div class='muted' style='font-size:13px'>{price}</div>" if price else ""))
+    for slot in f["slots"]:
+        ms = src_of_mask.get(slot, "")
+        h += _card(slot, slot.replace("_", " "), _kept_url(stash, srcmap.get(slot, "")),
+                   ms, _kept_url(stash, srcmap.get(ms, "")) if ms else "")
+    if f["prompt"]:
+        h += (f'<label class="m-l">Prompt</label>'
+              f'<textarea name="p__{_esc(f["prompt"])}">{_esc(vals.get(f["prompt"], ""))}</textarea>')
+    if f["negative"]:
+        h += (f'<label class="m-l">Negative prompt</label>'
+              f'<textarea name="p__{_esc(f["negative"])}" style="min-height:60px">'
+              f'{_esc(vals.get(f["negative"], ""))}</textarea>')
+    s = f["size"]
+    if s and s["kind"] == "wh":
+        cur = (vals.get(s["w"], ""), vals.get(s["h"], ""))
+        chosen = qp.get(f"p__{s['w']}") and qp.get(f"p__{s['h']}")
+        chips = ""
+        for label, w, hh in format_sizes(s["dw"], s["dh"]):
+            val = "" if label == "Original" else f"{w}x{hh}"
+            on = (not chosen and label == "Original") or (chosen and label != "Original"
+                                                          and (str(w), str(hh)) == cur)
+            chips += (f'<label><input type="radio" name="m_fmt" value="{val}" data-fmt'
+                      f'{" checked" if on else ""}><span>{label}</span></label>')
+        dis = "" if chosen else " disabled"
+        h += (f'<label class="m-l">Format <span class="muted">(text → image; an edited photo keeps its size)</span></label>'
+              f'<div class="m-chips">{chips}</div>'
+              f'<input type="hidden" name="p__{_esc(s["w"])}" value="{_esc(cur[0])}" data-fw{dis}>'
+              f'<input type="hidden" name="p__{_esc(s["h"])}" value="{_esc(cur[1])}" data-fh{dis}>')
+    elif s:
+        cur = qp.get(f"p__{s['name']}", "")
+        chips = (f'<label><input type="radio" name="p__{_esc(s["name"])}" value=""'
+                 f'{" checked" if not cur else ""}><span>Default</span></label>')
+        for c in s["choices"]:
+            chips += (f'<label><input type="radio" name="p__{_esc(s["name"])}" value="{_esc(c)}"'
+                      f'{" checked" if c == cur else ""}><span>{_esc(c)}</span></label>')
+        h += f'<label class="m-l">Format</label><div class="m-chips">{chips}</div>'
+    if f["seed"]:
+        h += (f'<label class="m-l">Seed <span class="muted">(empty = 🎲)</span></label>'
+              f'<input type="number" name="p__{_esc(f["seed"])}" inputmode="numeric" '
+              f'value="{_esc(qp.get("p__" + f["seed"], ""))}" placeholder="🎲 random">')
+    if f["magic"]:
+        on = str(vals.get(f["magic"], "")).lower() in ("true", "1", "on")
+        h += (f'<input type="hidden" name="p__{_esc(f["magic"])}" value="false">'
+              f'<label class="ckbox" style="margin-top:12px"><input type="checkbox" '
+              f'name="p__{_esc(f["magic"])}" value="true"{" checked" if on else ""}> Magic prompt</label>')
+    h += ('<div class="m-gen"><button class="btn">Generate</button></div></form>')
+    refresh = None
+    if job_id:
+        res, refresh = result_html(job_id, job)
+        h += f"<h2>Result</h2>{res}"
+    return h, refresh
+
+
 async def create_page(request: Request):
-    return HTMLResponse(page("Create", "<h2>Create</h2>", "create"))
+    body, refresh = create_body(request.query_params, admin._session_user(request) or "default")
+    return HTMLResponse(page("Create", body, "create", refresh=refresh, scripts=SHRINK_JS))
 
 
 async def jobs_page(request: Request):
