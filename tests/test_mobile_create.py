@@ -18,6 +18,14 @@ PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08
        b"\x00\x00\x00IEND\xaeB\x60\x82")
 
 
+def init_jobs(case):
+    """A throw-away job store for one test, the module state restored after it."""
+    saved = (jobs._DB_PATH, jobs._BLOB_DIR, jobs._DEFAULT_TTL, jobs._active)
+    case.addCleanup(lambda: setattr(jobs, "_active", saved[3]) or
+                    [setattr(jobs, k, v) for k, v in zip(("_DB_PATH", "_BLOB_DIR", "_DEFAULT_TTL"), saved)])
+    jobs.init(case.tmp.name + "/jobs.db", case.tmp.name + "/jobs", 86400)
+
+
 class Create(_Fixture):
     def setUp(self):
         super().setUp()
@@ -50,7 +58,7 @@ class Create(_Fixture):
     def test_result_below_with_continue(self):
         class B:
             def __init__(s, d, m, k, n=None): s.data, s.mime, s.kind, s.name = d, m, k, n
-        jobs.init(self.tmp.name + "/jobs.db", self.tmp.name + "/jobs", 86400)
+        init_jobs(self)
         jid = jobs.create("img2img", "Inp", "gpu")
         jobs.complete(jid, [B(PNG, "image/png", "image"), B(b"a red fox", "text/plain", "file", "prompt.txt")], None)
         t = self.page(f"model=Inp&job={jid}")

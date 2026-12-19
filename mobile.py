@@ -6,14 +6,16 @@ generate/mask/stash path (admin.generate). Imports admin, never main; admin
 registers the routes with a late import (mobile.register).
 Spec: docs/superpowers/specs/2026-12-19-mobile-media-design.md (local).
 """
+import asyncio
 import hashlib
 import html
 import math
+import time
 from typing import Optional
 from urllib.parse import urlencode
 
 from fastapi import Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 
 import adapters
 import admin
@@ -530,16 +532,84 @@ async def create_page(request: Request):
     return HTMLResponse(page("Create", body, "create", refresh=refresh, scripts=CREATE_SCRIPTS))
 
 
+# ── Jobs ───────────────────────────────────────────────────────────────────────
+JOBS_PAGE = 24
+
+
+def _age(ts) -> str:
+    s = max(0, int(time.time()) - int(ts or 0))
+    return (f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else
+            f"{s // 3600}h" if s < 86400 else f"{s // 86400}d")
+
+
+def _tile(j: dict) -> str:
+    st = j.get("status") or ""
+    badge = {"done": "ok", "failed": "bad", "cancelled": "warn"}.get(st, "warn")
+    th = (f'<img src="/ui/m/thumb/{admin._q(j["id"])}" loading="lazy" alt="">'
+          if st == "done" and j.get("result_count") else f"<span>{_esc(st)}</span>")
+    return (f'<a class="m-tile" data-k="job-{_esc(j["id"])}" href="/ui/m/job/{admin._q(j["id"])}">'
+            f'<div class="m-th">{th}</div><div class="m-tt"><b>{_esc(j.get("alias"))}</b><br>'
+            f'<span class="badge {badge}">{_esc(st)}</span> <span class="muted">{_age(j.get("created"))}'
+            f'{" · " + _esc(j.get("owner")) if j.get("owner") else ""}</span></div></a>')
+
+
 async def jobs_page(request: Request):
-    return HTMLResponse(page("Jobs", "<h2>Jobs</h2>", "jobs"))
+    qp = request.query_params
+    user = (qp.get("user") or "").strip() or None
+    before = (qp.get("before") or "").strip() or None
+    rows = await asyncio.to_thread(jobs.recent, JOBS_PAGE, media_only=True, owner=user, before=before)
+    owners = await asyncio.to_thread(jobs.owners)
+    opts = '<option value="">all users</option>' + "".join(
+        f'<option value="{_esc(o)}"{" selected" if o == user else ""}>{_esc(o)}</option>' for o in owners)
+    head = (f'<form method="get" action="/ui/m/jobs" class="m-row" style="margin:6px 0 10px">'
+            f'<select name="user" onchange="this.form.submit()" aria-label="User">{opts}</select></form>')
+    grid = ("<div class='m-grid'>" + "".join(_tile(j) for j in rows) + "</div>") if rows else (
+        "<p class='muted'>No media jobs" + (" this far back" if before else "") + ".</p>")
+    more = ""
+    if len(rows) == JOBS_PAGE:
+        more = (f'<a class="btn secondary m-btn m-more" href="/ui/m/jobs?'
+                f'{urlencode({**({"user": user} if user else {}), "before": rows[-1]["id"]})}">Load more</a>')
+    refresh = 5 if any(j["status"] in ("running", "queued") for j in rows) else 15
+    return HTMLResponse(page("Jobs", head + grid + more, "jobs", refresh=refresh))
 
 
 async def job_page(job_id: str, request: Request):
-    return HTMLResponse(page("Job", "<h2>Job</h2>", "jobs"))
+    job = await asyncio.to_thread(jobs.get, job_id)
+    if not job:
+        return HTMLResponse(page("Job", f"<p class='bad'>job {_esc(job_id)} not found</p>", "jobs"),
+                            status_code=404)
+    res, refresh = result_html(job_id, job)
+    cand = admin._media_candidate(job.get("alias", ""))
+    q, _ = admin._job_pg_query(job)
+    sub = {k[len("p__"):]: v for k, v in q.items() if k.startswith("p__")}
+    acts = (f'<a class="btn secondary m-btn" href="/ui/m?{return_query(job.get("alias", ""), sub, cand)}">'
+            f'Open in Create</a>')
+    if job.get("status") in ("queued", "running"):
+        acts += (f'<form method="post" action="/ui/job/{admin._q(job_id)}/cancel" style="display:inline">'
+                 f'<button class="btn danger m-btn" data-confirm="Cancel this job?">✕ Cancel</button></form>')
+    dur = ""
+    if job.get("started") and job.get("updated") and job.get("status") == "done":
+        dur = f" · {int(job['updated']) - int(job['started'])}s"
+    head = (f"<h2>{_esc(job.get('alias'))} <span class='muted' style='font-weight:normal'>"
+            f"· {_esc(job.get('status'))}{dur} · {_age(job.get('created'))} ago</span></h2>"
+            f"<div class='m-row' style='margin-bottom:10px'>{acts}</div>")
+    return HTMLResponse(page("Job", head + res, "jobs", refresh=refresh))
 
 
 async def thumb(job_id: str, request: Request):
-    return HTMLResponse("", status_code=404)
+    """A tile's picture: the job's history thumbnail, else its first image result as
+    stored. Never a non-image (a GLB/text result is no tile picture)."""
+    t = await asyncio.to_thread(jobs.history_thumb, job_id)
+    if t:
+        return Response(t[0], media_type=t[1], headers={"Cache-Control": "private, max-age=86400"})
+    job = await asyncio.to_thread(jobs.get, job_id)
+    for r in (job or {}).get("results", []):
+        if (r.get("mime") or "").lower().startswith("image/"):
+            rp = jobs.result_path(job_id, r["n"])
+            if rp:
+                return FileResponse(rp[0], media_type=r["mime"],
+                                    headers={"Cache-Control": "private, max-age=86400"})
+    return Response(status_code=404)
 
 
 def register(app) -> None:

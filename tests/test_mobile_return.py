@@ -11,7 +11,7 @@ from unittest.mock import patch
 import admin
 import jobs
 import store
-from tests.test_mobile_create import PNG
+from tests.test_mobile_create import PNG, init_jobs
 from tests.test_mobile_fields import COMFY
 from tests.test_ui_form_validation import _Fixture
 
@@ -77,7 +77,7 @@ class Return(_Fixture):
     def test_continue_returns_to_phone_edit_mode(self):
         class B:
             def __init__(s, d, m, k, n=None): s.data, s.mime, s.kind, s.name = d, m, k, n
-        jobs.init(self.tmp.name + "/jobs.db", self.tmp.name + "/jobs", 86400)
+        init_jobs(self)
         jid = jobs.create("img2img", "Inp", "gpu")
         jobs.complete(jid, [B(PNG, "image/png", "image")], None)
         r = self.c.post(f"/ui/playground/continue/{jid}/0", data={"ret": "m"}, follow_redirects=False)
