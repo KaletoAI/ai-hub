@@ -11010,7 +11010,8 @@ async def generate(request: Request):
     if mret:
         import mobile
         return RedirectResponse("/ui/m?" + mobile.return_query(
-            model, submitted, cand, view.get("job_id", ""), f.get("edit") == "1"), status_code=303)
+            model, submitted, cand, view.get("job_id", ""), f.get("edit") == "1") + "#m-result",
+            status_code=303)
     # Redirect to the GET view (form re-populated + live-updating) — instant feedback.
     q = urlencode({"sub": "media", "type": kind, "provider": str(f.get("provider", "") or ""),
                    **({"edit": "1"} if f.get("edit") == "1" else {}),

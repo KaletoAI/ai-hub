@@ -53,6 +53,12 @@ class Return(_Fixture):
         self.assertIn("p__prompt=a+fox", loc)
         self.assertNotIn("p__steps", loc)
 
+    def test_success_lands_on_the_result(self):
+        """A full page load after Generate started at the TOP — the user had to scroll
+        down to see the job. The redirect carries the result anchor."""
+        loc = self.gen({"ret": "m"}).headers["location"]
+        self.assertTrue(loc.endswith("#m-result"), loc)
+
     def test_without_ret_stays_desktop(self):
         r = self.gen({})
         self.assertTrue(r.headers["location"].startswith("/ui/playground?"))

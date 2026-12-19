@@ -121,6 +121,19 @@ class Create(_Fixture):
         """Review 2: 25 full-size snapshots of a 2048² canvas are ~400 MB on a phone."""
         self.assertIn("8e7/(W*H*4)", mobile.EDITOR_JS)
 
+    def test_generate_shows_it_is_sending(self):
+        """Generate uploads the photo and waits for the job: with no feedback a tap looked
+        ignored (and a second tap would start a second job)."""
+        self.assertIn("Sending", mobile.SHRINK_JS)
+        self.assertIn("pageshow", mobile.SHRINK_JS)       # back button: usable again
+        self.assertIn('class="btn" data-gen', self.page("model=Inp"))
+
+    def test_result_has_its_anchor(self):
+        import jobs as _jobs
+        init_jobs(self)
+        jid = _jobs.create("img2img", "Inp", "gpu")
+        self.assertIn('id="m-result"', self.page(f"model=Inp&job={jid}"))
+
     def test_chip_inputs_cannot_widen_the_page(self):
         """The hidden radio of a format chip inherited the console's input{width:100%}
         and stretched a 390 px phone page to 725 px (measured in Chromium)."""

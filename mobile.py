@@ -223,6 +223,16 @@ document.addEventListener('change',function(e){
   window.alert('This photo format cannot be read. Choose a JPEG or PNG.');}
  img.src=url;
 });
+// Generate uploads the photo and waits for the job row: show that at once, and take
+// the button away so a second tap cannot start a second job.
+document.addEventListener('submit',function(e){
+ var b=e.target.querySelector&&e.target.querySelector('[data-gen]');if(!b)return;
+ if(b.disabled){e.preventDefault();return;}
+ setTimeout(function(){b.disabled=true;b.textContent='\u23f3 Sending\u2026';},0);
+});
+window.addEventListener('pageshow',function(){       // back button (bfcache): usable again
+ var b=document.querySelector('[data-gen]');if(b){b.disabled=false;b.textContent='Generate';}
+});
 document.addEventListener('click',function(e){
  var t=e.target;if(!t||!t.closest)return;
  var rm=t.closest('[data-remove]');
@@ -562,11 +572,11 @@ def create_body(qp, user: str, status_msg: str = "") -> tuple:
         h += (f'<input type="hidden" name="p__{_esc(f["magic"])}" value="false">'
               f'<label class="ckbox" style="margin-top:12px"><input type="checkbox" '
               f'name="p__{_esc(f["magic"])}" value="true"{" checked" if on else ""}> Magic prompt</label>')
-    h += ('<div class="m-gen"><button class="btn">Generate</button></div></form>')
+    h += ('<div class="m-gen"><button class="btn" data-gen>Generate</button></div></form>')
     refresh = None
     if job_id:
         res, refresh = result_html(job_id, job)
-        h += f"<h2>Result</h2>{res}"
+        h += f'<h2 id="m-result">Result</h2>{res}'
     return h, refresh
 
 
