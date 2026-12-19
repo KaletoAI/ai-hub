@@ -5419,6 +5419,32 @@ def _missing_required_file(cand: dict, params: dict, upload_files: Optional[dict
     return None
 
 
+def _missing_required_image(cand: dict, upload_images: Optional[dict]) -> Optional[str]:
+    """The refusal for a ComfyUI alias whose `required` image slot (on_empty: required,
+    no 8×8 fallback) the request left empty while the workflow's loader names no file
+    of its own — or None. Without it the job ran and ComfyUI opened its input
+    DIRECTORY ("LoadImage: Is a directory"), far from the request that caused it."""
+    if adapters.cloud_kind(cand):
+        return None
+    wf = adapters.cand_workflow(cand) or {}
+    mapping = cand.get("mapping") or {}
+    have = {k for k, v in (upload_images or {}).items() if v}
+    for p in adapters.image_params(wf, mapping):
+        m = mapping.get(p) or {}
+        lbl = (m.get("label") or "").strip()
+        if adapters.slot_empty_mode(m) != "required" or have & ({p, lbl} - {""}):
+            continue
+        baked = ((wf.get(str(m.get("node"))) or {}).get("inputs") or {}).get(m.get("field"))
+        if isinstance(baked, str) and baked.strip():
+            continue
+        if m.get("role") == "mask":
+            return (f"`images.{lbl or p}` (the mask) is required for this alias — paint the "
+                    f"area to change first (white = change)")
+        return (f"`images.{lbl or p}` is required for this alias — send the image "
+                f"(see GET /v1/generations/<alias>/schema)")
+    return None
+
+
 JOB_MAX_TTL_DEFAULT = 7 * 86400
 
 
@@ -5546,7 +5572,8 @@ async def run_generation(body: dict, request: Request,
             raise HTTPException(400, str(e)) from e
     wf_maps = [(adapters.cand_workflow(c0) or {}, c0.get("mapping") or {})]
     refusal = (_client_param_refusal(params, wf_maps, _params_trusted(request))
-               or _missing_required_file(c0, params, upload_files))
+               or _missing_required_file(c0, params, upload_files)
+               or _missing_required_image(c0, upload_images))
     if refusal:
         raise HTTPException(400, refusal)
     # Masks in each candidate's own convention, sized to the source image — computed

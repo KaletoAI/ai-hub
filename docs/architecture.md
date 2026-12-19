@@ -528,6 +528,7 @@ textured GLB, not geometry reconstruction;
 the corrected multi-primitive GLB is not a supported input for another pass.
 Alias creation and live verification are operator steps, not sample-file side
 effects. Client and installation contract: `docs/anima-versa-face-retexture.md`.
+- A `required` IMAGE slot (`on_empty: required`) left empty while its loader names no file of its own is refused with 400 by `main._missing_required_image` before a job exists (mask slots say "paint the area to change"); before, ComfyUI opened its input DIRECTORY ("LoadImage: Is a directory") on the GPU box — `test_required_image_slot.py`.
 
 UniRig runtime compatibility (2026-10-13, K12 RTX 3090): the isolated
 `cumm 0.8.2+cu130torch2.11` / `spconv 2.3.8+cu130torch2.11` wheels omitted
