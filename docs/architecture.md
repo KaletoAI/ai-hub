@@ -2099,6 +2099,15 @@ per-user upload stash (`_pg_images`) on purpose. `mobile.py` imports `admin`, ne
 - The desktop Playground and Media Jobs show "📱 Mobile view" only below 800 px
   (`.m-only`).
 
+- **HEIC photos** (a phone camera's default): most browsers cannot decode them, and
+  neither ComfyUI nor plain PIL can — a kept HEIC was stored as `in_0.png` and failed
+  far away in LoadImage (Is a directory / unreadable). `generate()` turns every
+  uploaded `img__` HEIC/HEIF (`admin._is_heif`, by the `ftyp` brand) into a JPEG
+  (EXIF-upright, longest side 2048, `_heif_to_jpeg` in a worker thread, needs
+  `pillow-heif`) and refuses an unreadable one with 400. The phone, when its browser
+  cannot decode the picked file, POSTs it to `/ui/m/convert` (writes nothing) and uses
+  the JPEG for the preview, the mask editor and the upload — `test_mobile_heic.py`.
+
 ### Media statistics — the job store, not the call log
 
 A ComfyUI/cloud generation is a

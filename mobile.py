@@ -207,7 +207,20 @@ document.addEventListener('change',function(e){
   if(Math.max(w,h)<=MAX&&f.type!=='image/heic'){c.setAttribute('data-w',w);c.setAttribute('data-h',h);shown(c,url);return;}
   draw(img,w,h,fin);
  };
- img.onerror=function(){shown(c,url);};
+ img.onerror=function(){            // HEIC & co.: the server makes a JPEG of it
+  var st=c.querySelector('.m-st');if(st)st.textContent='converting…';
+  var fd=new FormData();fd.append('file',f,f.name||'photo');
+  var x=new XMLHttpRequest();x.open('POST','/ui/m/convert');x.responseType='blob';
+  x.onload=function(){
+   if(x.status===200&&x.response){var b=x.response,j=new Image(),u=URL.createObjectURL(b);
+    j.onload=function(){setFile(inp,b,(f.name||'photo').replace(/\.[^.]*$/,'')+'.jpg');
+     c.setAttribute('data-w',j.naturalWidth);c.setAttribute('data-h',j.naturalHeight);shown(c,u);};
+    j.onerror=bad;j.src=u;}
+   else bad();};
+  x.onerror=bad;x.send(fd);
+ };
+ function bad(){inp.value='';var st=c.querySelector('.m-st');if(st)st.textContent='empty';
+  window.alert('This photo format cannot be read. Choose a JPEG or PNG.');}
  img.src=url;
 });
 document.addEventListener('click',function(e){
@@ -643,11 +656,25 @@ async def thumb(job_id: str, request: Request):
     return Response(status_code=404)
 
 
+async def convert(request: Request):
+    """POST a photo the phone's browser cannot decode (HEIC) → a viewable JPEG for the
+    card preview and the mask editor. Writes nothing; Generate converts again anyway."""
+    f = await admin._multipart(request)
+    data = f.get("file")
+    if not isinstance(data, (bytes, bytearray)) or not admin._is_heif(data):
+        return Response("not a HEIC photo", status_code=415)
+    out = await asyncio.to_thread(admin._heif_to_jpeg, bytes(data))
+    if not out:
+        return Response("this HEIC photo could not be read", status_code=415)
+    return Response(out, media_type="image/jpeg")
+
+
 def register(app) -> None:
     app.add_api_route("/ui/m", create_page, methods=["GET"])
     app.add_api_route("/ui/m/jobs", jobs_page, methods=["GET"])
     app.add_api_route("/ui/m/job/{job_id}", job_page, methods=["GET"])
     app.add_api_route("/ui/m/thumb/{job_id}", thumb, methods=["GET"])
+    app.add_api_route("/ui/m/convert", convert, methods=["POST"])
 
 
 # Everything the Create page (and generate()'s mobile error render) puts after </main>.

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import hashlib
 import hmac
 import html
@@ -9609,6 +9610,33 @@ def _pg_is_image(data) -> bool:
             or (b[:4] == b"RIFF" and b[8:12] == b"WEBP"))
 
 
+_HEIF_BRANDS = (b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1")
+
+
+def _is_heif(data) -> bool:
+    """A HEIC/HEIF photo (a phone camera's default) by its ISO-BMFF `ftyp` brand."""
+    b = bytes(data or b"")[:12]
+    return len(b) == 12 and b[4:8] == b"ftyp" and b[8:12] in _HEIF_BRANDS
+
+
+def _heif_to_jpeg(data: bytes, max_side: int = 2048) -> Optional[bytes]:
+    """HEIC → JPEG (EXIF-upright, longest side `max_side`, quality 92), or None when it
+    cannot be read. Blocking — call it in a worker thread. Neither browsers (most) nor
+    ComfyUI nor plain PIL read HEIC, so a kept HEIC was a silent dead input."""
+    try:
+        import pillow_heif
+        from PIL import Image, ImageOps
+        pillow_heif.register_heif_opener()
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+        im = im.convert("RGB")
+        im.thumbnail((max_side, max_side))
+        out = io.BytesIO()
+        im.save(out, "JPEG", quality=92)
+        return out.getvalue()
+    except Exception:
+        return None
+
+
 def _pg_mask_pairs(cand: Optional[dict]) -> dict:
     """{mask param: source param} of an alias, in the PLAYGROUND's keys (mapping params
     on a ComfyUI alias, public names on a cloud model) — adapters.mask_slots speaks
@@ -10893,11 +10921,18 @@ async def generate(request: Request):
         up = next((k for k in (f"file__{p}", f"img__{p}")
                    if isinstance(f.get(k), (bytes, bytearray)) and f[k].strip()), None)
         if up:
+            data = bytes(f[up])
+            fname = str(f.get(f"{up}__filename") or "")
+            if up.startswith("img__") and _is_heif(data):   # a phone photo: HEIC → JPEG
+                data = await asyncio.to_thread(_heif_to_jpeg, data)
+                if not data:
+                    return _err(f"the HEIC photo for `{p}` could not be read — "
+                                f"choose a JPEG or PNG", 400)
+                fname = (fname.rsplit(".", 1)[0] if fname else p) + ".jpg"
             # the browser's filename, because a mesh's type lives in its extension —
             # and a fallback that HAS one: a name without a suffix would go out as
             # application/octet-stream and the API could not name the file's kind.
-            stash[p] = (str(f.get(f"{up}__filename") or "")
-                        or (f"{p}.glb" if up.startswith("file__") else f"{p}.png"), bytes(f[up]))
+            stash[p] = (fname or (f"{p}.glb" if up.startswith("file__") else f"{p}.png"), data)
             continue
         ref = str(f.get(f"hist__{p}", "") or "").strip()
         if ref:
