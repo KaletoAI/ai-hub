@@ -92,6 +92,35 @@ class Create(_Fixture):
         shown = re.findall(r'<div class="m-card" data-slot="([^"]+)"(?![^>]*hidden)', t)
         self.assertEqual(shown, ["image", "image_2", "image_4"])
 
+    def test_kept_file_without_preview_is_still_shown(self):
+        """Review 1: a kept BMP (no preview the server knows) said "empty" and folded
+        away while generate() still sent it."""
+        cand = {**COMFY, "backend": "gpu", "task": "img2img"}
+        wf = dict(cand["workflow_json"]); mp = dict(cand["mapping"])
+        for i in range(3, 5):
+            wf[f"r{i}"] = {"class_type": "LoadImage", "inputs": {"image": "x.png"}}
+            mp[f"image_{i}"] = {"node": f"r{i}", "field": "image"}
+        store.upsert("Many", [{**cand, "workflow_json": wf, "mapping": mp}])
+        admin._pg_images["default"] = {"image_4": ("old.bmp", b"BM" + b"\0" * 60)}
+        t = self.page("model=Many")
+        card = re.search(r'<div class="m-card" data-slot="image_4"[^>]*>.*?</div>', t, re.S).group(0)
+        self.assertNotIn("hidden>", card.split("\n")[0][:80])
+        self.assertIn("kept", card)
+
+    def test_unmatched_carried_size_falls_back_to_original(self):
+        """Review 3: a size carried from another model that matches no chip of this one
+        was sent while no chip showed as chosen."""
+        t = self.page("model=Inp&p__width=1360&p__height=768")
+        self.assertRegex(t, r'value="1360x768" data-fmt checked')
+        self.assertRegex(t, r'name="p__width" value="1360" data-fw>')
+        t = self.page("model=Inp&p__width=1000&p__height=999")
+        self.assertRegex(t, r'value="" data-fmt checked')
+        self.assertRegex(t, r'name="p__width" value="[^"]*" data-fw disabled')
+
+    def test_undo_is_capped_by_memory(self):
+        """Review 2: 25 full-size snapshots of a 2048² canvas are ~400 MB on a phone."""
+        self.assertIn("8e7/(W*H*4)", mobile.EDITOR_JS)
+
     def test_chip_inputs_cannot_widen_the_page(self):
         """The hidden radio of a format chip inherited the console's input{width:100%}
         and stretched a 390 px phone page to 725 px (measured in Chromium)."""

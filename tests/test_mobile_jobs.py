@@ -44,6 +44,15 @@ class MobileJobs(_Fixture):
         self.assertTrue(r.headers["content-type"].startswith("image/"))
         self.assertEqual(self.c.get(f"/ui/m/thumb/{self.b}").status_code, 404)
 
+    def test_cancel_returns_to_phone(self):
+        """Review 4: Cancel on the phone job page landed on the desktop job page."""
+        t = self.c.get(f"/ui/m/job/{self.b}").text
+        self.assertRegex(t, rf'action="/ui/job/{self.b}/cancel"[^>]*><input type="hidden" name="ret" value="m">')
+        r = self.c.post(f"/ui/job/{self.b}/cancel", data={"ret": "m"}, follow_redirects=False)
+        self.assertEqual(r.headers["location"], f"/ui/m/job/{self.b}")
+        r = self.c.post(f"/ui/job/{self.b}/cancel", follow_redirects=False)
+        self.assertEqual(r.headers["location"], f"/ui/job/{self.b}")
+
     def test_job_view(self):
         t = self.c.get(f"/ui/m/job/{self.a}").text
         self.assertIn(f"/ui/playground/result/{self.a}/0", t)

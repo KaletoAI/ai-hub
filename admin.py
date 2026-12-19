@@ -12534,9 +12534,11 @@ async def job_handover(job_id: str, request: Request):
     return RedirectResponse(f"/ui/job/{_q(job_id)}?msg={_q(msg)}", status_code=303)
 
 
-async def job_cancel(job_id: str):
+async def job_cancel(job_id: str, request: Request):
     if _cancel_generation:
         await _cancel_generation(job_id)
+    if (await _form(request)).get("ret") == "m":         # Cancel on the phone job page
+        return RedirectResponse(f"/ui/m/job/{_q(job_id)}", status_code=303)
     return RedirectResponse(f"/ui/job/{job_id}", status_code=303)
 
 

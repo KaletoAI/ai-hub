@@ -291,7 +291,8 @@ function dot(e){var p=ipt(e),r=(Number(q('.me-size').value)||48)/2/v.s;
  cx.fillStyle='#f00';cx.strokeStyle='#f00';cx.lineWidth=2*r;cx.lineCap='round';
  if(last){cx.beginPath();cx.moveTo(last.x,last.y);cx.lineTo(p.x,p.y);cx.stroke();}
  cx.beginPath();cx.arc(p.x,p.y,r,0,Math.PI*2);cx.fill();last=p;}
-function snap(){undo.push(cx.getImageData(0,0,W,H));if(undo.length>25)undo.shift();}
+function snap(){undo.push(cx.getImageData(0,0,W,H));
+ var max=Math.max(3,Math.min(25,Math.floor(8e7/(W*H*4))));while(undo.length>max)undo.shift();}
 function two(){var k=[],i;for(i in pts)if(pts.hasOwnProperty(i))k.push(pts[i]);return k;}
 function mid(a,b){return {x:(a.clientX+b.clientX)/2,y:(a.clientY+b.clientY)/2};}
 function dist(a,b){var dx=a.clientX-b.clientX,dy=a.clientY-b.clientY;return Math.sqrt(dx*dx+dy*dy)||1;}
@@ -373,11 +374,11 @@ def _kept_url(stash: dict, key: str) -> str:
 
 
 def _card(slot: str, label: str, url: str, mask_slot: str = "", murl: str = "",
-          folded: bool = False) -> str:
+          folded: bool = False, kept: bool = False) -> str:
     """One image slot: preview of exactly what is sent (the kept picture, or the new
     photo), Choose photo (shrunk in the browser), Remove; a mask source also gets
     Paint mask + the hidden mask fields the editor writes (same names as the desktop)."""
-    st = "kept" if url else "empty"
+    st = "kept" if url else ("kept (no preview)" if kept else "empty")
     prev = (f'<img class="m-src" src="{_esc(url)}" alt="">' if url else '<img class="m-src" hidden alt="">')
     mprev = ""
     mfields = mbtn = ""
@@ -492,12 +493,15 @@ def create_body(qp, user: str, status_msg: str = "") -> tuple:
     for slot in f["slots"]:
         ms = src_of_mask.get(slot, "")
         url = _kept_url(stash, srcmap.get(slot, ""))
-        fold = not ms and not url and empty_shown
-        if not ms and not url:
+        # kept = anything in the stash for this slot — generate() sends it whether or
+        # not it has a preview, so it must never look empty or fold away
+        kept = isinstance(stash.get(srcmap.get(slot, "")), tuple)
+        fold = not ms and not kept and empty_shown
+        if not ms and not kept:
             empty_shown = True
         folded_any = folded_any or fold
         h += _card(slot, f["labels"].get(slot, slot), url,
-                   ms, _kept_url(stash, srcmap.get(ms, "")) if ms else "", folded=fold)
+                   ms, _kept_url(stash, srcmap.get(ms, "")) if ms else "", folded=fold, kept=kept)
     if folded_any:
         h += ('<button type="button" class="btn secondary m-btn" data-addref '
               'style="width:100%">+ Add reference image</button>')
@@ -511,9 +515,13 @@ def create_body(qp, user: str, status_msg: str = "") -> tuple:
     s = f["size"]
     if s and s["kind"] == "wh":
         cur = (vals.get(s["w"], ""), vals.get(s["h"], ""))
-        chosen = qp.get(f"p__{s['w']}") and qp.get(f"p__{s['h']}")
+        sizes = format_sizes(s["dw"], s["dh"])
+        # a carried size counts only when one of THIS model's chips shows it — else it
+        # would go out while no chip says so
+        chosen = bool(qp.get(f"p__{s['w']}") and qp.get(f"p__{s['h']}")
+                      and any((str(w), str(hh)) == cur for lb, w, hh in sizes if lb != "Original"))
         chips = ""
-        for label, w, hh in format_sizes(s["dw"], s["dh"]):
+        for label, w, hh in sizes:
             val = "" if label == "Original" else f"{w}x{hh}"
             on = (not chosen and label == "Original") or (chosen and label != "Original"
                                                           and (str(w), str(hh)) == cur)
@@ -607,7 +615,8 @@ async def job_page(job_id: str, request: Request):
     acts = (f'<a class="btn secondary m-btn" href="/ui/m?{return_query(job.get("alias", ""), sub, cand)}">'
             f'Open in Create</a>')
     if job.get("status") in ("queued", "running"):
-        acts += (f'<form method="post" action="/ui/job/{admin._q(job_id)}/cancel" style="display:inline">'
+        acts += (f'<form method="post" action="/ui/job/{admin._q(job_id)}/cancel">'
+                 f'<input type="hidden" name="ret" value="m">'
                  f'<button class="btn danger m-btn" data-confirm="Cancel this job?">✕ Cancel</button></form>')
     dur = ""
     if job.get("started") and job.get("updated") and job.get("status") == "done":
