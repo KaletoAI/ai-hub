@@ -14906,6 +14906,8 @@ def register(app) -> None:
     app.add_api_route("/ui/job/{job_id}/input/{n}", job_input, methods=["GET"])
     app.add_api_route("/ui/job/{job_id}/to-playground", job_to_playground, methods=["GET"])
     app.add_api_route("/ui/playground/continue/{job_id}/{n}", pg_continue, methods=["POST"])
+    import mobile                       # late: mobile imports admin (phone view /ui/m)
+    mobile.register(app)
     app.add_api_route("/ui/job/{job_id}/cancel", job_cancel, methods=["POST"])
     app.add_api_route("/ui/job/{job_id}/handover", job_handover, methods=["POST"])
     app.add_api_route("/ui/dashboard", dashboard_page, methods=["GET"])
