@@ -10,6 +10,7 @@ import hashlib
 import html
 import math
 from typing import Optional
+from urllib.parse import urlencode
 
 from fastapi import Request
 from fastapi.responses import HTMLResponse
@@ -132,6 +133,16 @@ def visible_params(cand: Optional[dict]) -> list:
     if s:
         out += [s["w"], s["h"]] if s["kind"] == "wh" else [s["name"]]
     return out
+
+
+def return_query(model: str, submitted: dict, cand: Optional[dict], job_id: str = "",
+                 edit: bool = False) -> str:
+    """The /ui/m query after a mobile generate / Continue editing: model, edit, job and
+    only the p__ values of the fields the phone shows (visible_params)."""
+    keep = set(visible_params(cand))
+    q = {"model": model, **({"edit": "1"} if edit else {}), **({"job": job_id} if job_id else {})}
+    q.update({f"p__{p}": v for p, v in submitted.items() if p in keep and str(v) != ""})
+    return urlencode(q)
 
 
 def page(title: str, body: str, active: str, refresh: Optional[int] = None,

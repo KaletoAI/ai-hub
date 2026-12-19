@@ -10840,7 +10840,17 @@ async def generate(request: Request):
     kind = _media_kind(str(f.get("type", "")))
     vals = {"model": model, "backend": force_bk, "type": kind, **submitted}
 
+    mret = f.get("ret") == "m"                 # submitted from the phone view (/ui/m)
+
     def _err(msg: str, status: int = 404):
+        if mret:
+            # The PHONE page as typed — a desktop page on a phone would lose the user.
+            import mobile
+            qp = {"model": model, **({"edit": "1"} if f.get("edit") == "1" else {}),
+                  **{f"p__{p}": v for p, v in submitted.items()}}
+            mb, _ = mobile.create_body(qp, user, f"Error {status}: {msg}")
+            return HTMLResponse(mobile.page("Create", mb, "create", scripts=mobile.SHRINK_JS),
+                                status_code=status)
         all_rows = _media_models(kind)
         aliases, vals["provider"] = _media_by_provider(all_rows, str(f.get("provider", "") or ""))
         result_html = f'<h2>Result</h2><p class="bad">Error {status}: {_esc(msg)}</p>'
@@ -10931,6 +10941,12 @@ async def generate(request: Request):
     # A REAL API call through POST /v1/generations (reference images as the API's
     # per-field base64 `images` dict, meshes as `files` data-URIs) — the playground
     # tests the API, bypassing nothing.
+    if mret and images and any(sp in images for sp in _pg_mask_pairs(cand).values()):
+        # Phone inpaint: the photo decides the size — a format chip left on from a
+        # text-to-image run would resize (and so shift) the masked edit.
+        import mobile
+        for k in ("width", "height", *mobile._CHOICE_SIZES):
+            body["params"].pop(k, None)
     if images:
         body["images"] = {p: base64.b64encode(d).decode() for p, (_, d) in images.items()}
     if files:
@@ -10954,6 +10970,10 @@ async def generate(request: Request):
         view = r.json()
     except HTTPException as e:
         return _err(str(e.detail), e.status_code)
+    if mret:
+        import mobile
+        return RedirectResponse("/ui/m?" + mobile.return_query(
+            model, submitted, cand, view.get("job_id", ""), f.get("edit") == "1"), status_code=303)
     # Redirect to the GET view (form re-populated + live-updating) — instant feedback.
     q = urlencode({"sub": "media", "type": kind, "provider": str(f.get("provider", "") or ""),
                    **({"edit": "1"} if f.get("edit") == "1" else {}),
@@ -12418,9 +12438,15 @@ async def pg_continue(job_id: str, n: int, request: Request):
     stash["@source"] = ("result.png", data)
     # _media_candidate, not store.get: a catalog model (most mask-capable cloud models)
     # is not in the store, and its kept mask would stay for the new picture.
-    for mp, sp in _pg_mask_pairs(_media_candidate(job.get("alias", ""))).items():
+    cand = _media_candidate(job.get("alias", ""))
+    for mp, sp in _pg_mask_pairs(cand).items():
         stash.pop(mp, None)
         stash[sp] = ("result.png", data)
+    if (await _form(request)).get("ret") == "m":         # Continue editing on the phone
+        import mobile
+        sub = {k[len("p__"):]: v for k, v in q.items() if k.startswith("p__")}
+        return RedirectResponse("/ui/m?" + mobile.return_query(job.get("alias", ""), sub, cand, "", True),
+                                status_code=303)
     return RedirectResponse(f"/ui/playground?{urlencode(q)}", status_code=303)
 
 
