@@ -160,7 +160,7 @@ def page(title: str, body: str, active: str, refresh: Optional[int] = None,
     return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
             f'<title>{_esc(title)} · AI-Hub</title>'
-            f'<style>{admin._CSS}{CSS}</style></head><body>{head}'
+            f'<style>{admin._CSS}{CSS}{EDITOR_CSS}</style></head><body>{head}'
             f'<main class="m-main"{live}>{body}</main>'
             f'{scripts}{admin._CONFIRM_JS}{admin._LIVE_JS}</body></html>')
 
@@ -231,6 +231,127 @@ window.gwMSwitch=function(sel){
   q+='&'+encodeURIComponent(x.name)+'='+encodeURIComponent(x.value);}
  location.href='/ui/m?'+q;
 };
+})();</script>"""
+
+
+# ── Full-screen mask editor ────────────────────────────────────────────────────
+# Outside <main> (a running job's live tick morphs <main>; an open editor must survive
+# it). One finger paints/erases, two fingers pinch-zoom and pan (a stroke the second
+# finger interrupts is taken back). Done writes the desktop's mask contract into the
+# card's maskdata__<slot>: black/white PNG at the photo's own size, white = change.
+EDITOR_CSS = """
+#m-editor{position:fixed;left:0;top:0;right:0;bottom:0;z-index:50;background:#000;display:flex;flex-direction:column}
+#m-editor[hidden]{display:none}
+.me-stage{flex:1;position:relative;overflow:hidden;touch-action:none}
+.me-wrap{position:absolute;left:0;top:0;transform-origin:0 0}
+.me-wrap img,.me-wrap canvas{position:absolute;left:0;top:0;display:block}
+.me-wrap canvas{opacity:.45}
+.me-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px 8px calc(8px + env(safe-area-inset-bottom));background:#151920}
+.me-bar button{min-height:44px;min-width:44px;font-size:16px}
+.me-bar button[aria-pressed=true]{background:var(--btn,#2563eb);color:#fff}
+.me-bar input[type=range]{flex:1 1 100%;height:32px}
+.me-bar .me-done{margin-left:auto}
+"""
+
+EDITOR_HTML = (
+    '<div id="m-editor" hidden><div class="me-stage"><div class="me-wrap">'
+    '<img alt=""><canvas></canvas></div></div>'
+    '<div class="me-bar"><input type="range" class="me-size" min="8" max="160" value="48" '
+    'aria-label="Brush size">'
+    '<button type="button" class="btn secondary" data-me="paint" aria-pressed="true">🖌 Paint</button>'
+    '<button type="button" class="btn secondary" data-me="erase" aria-pressed="false">⌫ Erase</button>'
+    '<button type="button" class="btn secondary" data-me="undo" aria-label="Undo">↶</button>'
+    '<button type="button" class="btn secondary" data-me="clear" aria-label="Clear">🗑</button>'
+    '<button type="button" class="btn secondary" data-me="cancel">Cancel</button>'
+    '<button type="button" class="btn me-done" data-me="done">Done</button></div></div>')
+
+EDITOR_JS = r"""<script>
+function mMaskToBW(a){var o=new Uint8ClampedArray(a.length);
+ for(var i=0;i<a.length;i+=4){var v=a[i+3]>=128?255:0;o[i]=o[i+1]=o[i+2]=v;o[i+3]=255;}return o;}
+(function(){
+if(typeof document==='undefined'||window.gwMEditor)return;
+var ed,stage,wrap,img,cv,cx,card=null,tool='paint',undo=[],pts={},drawing=false,last=null,
+ v={s:1,tx:0,ty:0},pinch=null,W=0,H=0;
+function q(s){return ed.querySelector(s);}
+function apply(){wrap.style.transform='translate('+v.tx+'px,'+v.ty+'px) scale('+v.s+')';}
+function fit(){var r=stage.getBoundingClientRect(),s=Math.min(r.width/W,r.height/H);
+ v.s=s;v.tx=(r.width-W*s)/2;v.ty=(r.height-H*s)/2;apply();}
+function ipt(e){var r=stage.getBoundingClientRect();return {x:(e.clientX-r.left-v.tx)/v.s,y:(e.clientY-r.top-v.ty)/v.s};}
+function dot(e){var p=ipt(e),r=(Number(q('.me-size').value)||48)/2/v.s;
+ cx.globalCompositeOperation=tool==='erase'?'destination-out':'source-over';
+ cx.fillStyle='#f00';cx.strokeStyle='#f00';cx.lineWidth=2*r;cx.lineCap='round';
+ if(last){cx.beginPath();cx.moveTo(last.x,last.y);cx.lineTo(p.x,p.y);cx.stroke();}
+ cx.beginPath();cx.arc(p.x,p.y,r,0,Math.PI*2);cx.fill();last=p;}
+function snap(){undo.push(cx.getImageData(0,0,W,H));if(undo.length>25)undo.shift();}
+function two(){var k=[],i;for(i in pts)if(pts.hasOwnProperty(i))k.push(pts[i]);return k;}
+function mid(a,b){return {x:(a.clientX+b.clientX)/2,y:(a.clientY+b.clientY)/2};}
+function dist(a,b){var dx=a.clientX-b.clientX,dy=a.clientY-b.clientY;return Math.sqrt(dx*dx+dy*dy)||1;}
+function loadMask(src){var m=new Image();m.onload=function(){
+  var t=document.createElement('canvas');t.width=W;t.height=H;var tx=t.getContext('2d');tx.drawImage(m,0,0,W,H);
+  var d=tx.getImageData(0,0,W,H),p=d.data;
+  for(var i=0;i<p.length;i+=4){var on=p[i]>=128;p[i]=255;p[i+1]=0;p[i+2]=0;p[i+3]=on?255:0;}
+  cx.putImageData(d,0,0);};m.src=src;}
+function open(c){
+ var src=c.querySelector('img.m-src');
+ if(!src||src.hidden||!src.getAttribute('src')){window.alert('Choose a photo first.');return;}
+ card=c;ed.hidden=false;document.body.style.overflow='hidden';
+ img.onload=function(){W=img.naturalWidth;H=img.naturalHeight;
+  img.style.width=W+'px';img.style.height=H+'px';cv.width=W;cv.height=H;
+  cv.style.width=W+'px';cv.style.height=H+'px';wrap.style.width=W+'px';wrap.style.height=H+'px';
+  cx=cv.getContext('2d');cx.clearRect(0,0,W,H);undo=[];fit();
+  var ta=c.querySelector('textarea[data-maskdata]'),mp=c.querySelector('img.m-mprev');
+  if(ta&&ta.value)loadMask(ta.value);else if(mp&&!mp.hidden&&mp.getAttribute('src'))loadMask(mp.getAttribute('src'));};
+ img.src=src.getAttribute('src');}
+function close(){ed.hidden=true;document.body.style.overflow='';card=null;pts={};drawing=false;pinch=null;}
+function done(){
+ var d=cx.getImageData(0,0,W,H),bw=mMaskToBW(d.data),any=false;
+ for(var i=0;i<bw.length;i+=4){if(bw[i]){any=true;break;}}
+ var ta=card.querySelector('textarea[data-maskdata]'),cl=card.querySelector('input[data-mclear]'),
+  mp=card.querySelector('img.m-mprev');
+ if(any){var t=document.createElement('canvas');t.width=W;t.height=H;
+  t.getContext('2d').putImageData(new ImageData(bw,W,H),0,0);var url=t.toDataURL('image/png');
+  ta.value=url;if(cl)cl.disabled=true;if(mp){mp.src=url;mp.hidden=false;}}
+ else{ta.value='';if(cl)cl.disabled=false;if(mp){mp.hidden=true;mp.removeAttribute('src');}}
+ var st=card.querySelector('.m-st');if(st)st.textContent=any?'mask painted':'no mask';
+ close();}
+function init(){
+ ed=document.getElementById('m-editor');if(!ed)return;
+ stage=q('.me-stage');wrap=q('.me-wrap');img=q('.me-wrap img');cv=q('.me-wrap canvas');
+ stage.addEventListener('pointerdown',function(e){e.preventDefault();
+  try{stage.setPointerCapture(e.pointerId);}catch(x){}
+  pts[e.pointerId]=e;var k=two();
+  if(k.length===1){snap();drawing=true;last=null;dot(e);}
+  else if(k.length===2){
+   if(drawing&&undo.length){cx.putImageData(undo.pop(),0,0);}drawing=false;last=null;
+   var m=mid(k[0],k[1]),r=stage.getBoundingClientRect();
+   pinch={d:dist(k[0],k[1]),s:v.s,ix:(m.x-r.left-v.tx)/v.s,iy:(m.y-r.top-v.ty)/v.s};}
+ });
+ stage.addEventListener('pointermove',function(e){if(!pts[e.pointerId])return;pts[e.pointerId]=e;
+  var k=two();
+  if(pinch&&k.length>=2){var r=stage.getBoundingClientRect(),m=mid(k[0],k[1]),fs=Math.min(stage.clientWidth/W,stage.clientHeight/H);
+   v.s=Math.max(fs*0.5,Math.min(fs*8,pinch.s*dist(k[0],k[1])/pinch.d));
+   v.tx=m.x-r.left-pinch.ix*v.s;v.ty=m.y-r.top-pinch.iy*v.s;apply();}
+  else if(drawing)dot(e);});
+ function up(e){delete pts[e.pointerId];if(two().length<2)pinch=null;if(!two().length){drawing=false;last=null;}}
+ stage.addEventListener('pointerup',up);stage.addEventListener('pointercancel',up);
+ ed.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('[data-me]'):null;if(!b)return;
+  var a=b.getAttribute('data-me');
+  if(a==='paint'||a==='erase'){tool=a;var bs=ed.querySelectorAll('[data-me=paint],[data-me=erase]');
+   for(var i=0;i<bs.length;i++)bs[i].setAttribute('aria-pressed',bs[i]===b?'true':'false');}
+  else if(a==='undo'){if(undo.length)cx.putImageData(undo.pop(),0,0);}
+  else if(a==='clear'){snap();cx.clearRect(0,0,W,H);}
+  else if(a==='cancel')close();
+  else if(a==='done')done();});
+ window.addEventListener('resize',function(){if(!ed.hidden&&W)fit();});
+}
+document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('[data-paint]'):null;
+ if(!b)return;var c=b;while(c&&!(c.classList&&c.classList.contains('m-card')))c=c.parentNode;if(c)open(c);});
+document.addEventListener('m-image',function(e){var c=e.target;if(!c.querySelector)return;
+ var ta=c.querySelector('textarea[data-maskdata]');if(!ta)return;ta.value='';
+ var mp=c.querySelector('img.m-mprev');if(mp){mp.hidden=true;mp.removeAttribute('src');}
+ var cl=c.querySelector('input[data-mclear]');if(cl)cl.disabled=false;});
+window.gwMEditor={open:open};
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();
 })();</script>"""
 
 
@@ -406,7 +527,7 @@ def create_body(qp, user: str, status_msg: str = "") -> tuple:
 
 async def create_page(request: Request):
     body, refresh = create_body(request.query_params, admin._session_user(request) or "default")
-    return HTMLResponse(page("Create", body, "create", refresh=refresh, scripts=SHRINK_JS))
+    return HTMLResponse(page("Create", body, "create", refresh=refresh, scripts=CREATE_SCRIPTS))
 
 
 async def jobs_page(request: Request):
@@ -426,3 +547,7 @@ def register(app) -> None:
     app.add_api_route("/ui/m/jobs", jobs_page, methods=["GET"])
     app.add_api_route("/ui/m/job/{job_id}", job_page, methods=["GET"])
     app.add_api_route("/ui/m/thumb/{job_id}", thumb, methods=["GET"])
+
+
+# Everything the Create page (and generate()'s mobile error render) puts after </main>.
+CREATE_SCRIPTS = EDITOR_HTML + SHRINK_JS + EDITOR_JS

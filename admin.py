@@ -10849,7 +10849,7 @@ async def generate(request: Request):
             qp = {"model": model, **({"edit": "1"} if f.get("edit") == "1" else {}),
                   **{f"p__{p}": v for p, v in submitted.items()}}
             mb, _ = mobile.create_body(qp, user, f"Error {status}: {msg}")
-            return HTMLResponse(mobile.page("Create", mb, "create", scripts=mobile.SHRINK_JS),
+            return HTMLResponse(mobile.page("Create", mb, "create", scripts=mobile.CREATE_SCRIPTS),
                                 status_code=status)
         all_rows = _media_models(kind)
         aliases, vals["provider"] = _media_by_provider(all_rows, str(f.get("provider", "") or ""))
