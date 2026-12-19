@@ -21,6 +21,14 @@ class Editor(_Fixture):
         self.assertGreater(t.find('id="m-editor"'), t.find("</main>"))
         self.assertIn("gwMEditor", t)
 
+    def test_no_giant_scaled_layer(self):
+        """A phone showed the editor BLACK: the photo was laid out at its full 2048 px
+        and shrunk with transform:scale(), one composited layer of >6000 device px at
+        DPR 3 — past what mobile Safari can back, so it paints nothing. The editor sizes
+        the picture to what is on screen instead (the canvas keeps its full pixels)."""
+        self.assertNotIn("scale(", mobile.EDITOR_JS)
+        self.assertNotIn("transform", mobile.EDITOR_CSS)
+
     def test_es5(self):
         self.assertIsNone(re.search(r"=>|\blet |\bconst |`", mobile.EDITOR_JS))
 

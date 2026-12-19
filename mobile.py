@@ -252,8 +252,8 @@ EDITOR_CSS = """
 #m-editor{position:fixed;left:0;top:0;right:0;bottom:0;z-index:50;background:#000;display:flex;flex-direction:column}
 #m-editor[hidden]{display:none}
 .me-stage{flex:1;position:relative;overflow:hidden;touch-action:none}
-.me-wrap{position:absolute;left:0;top:0;transform-origin:0 0}
-.me-wrap img,.me-wrap canvas{position:absolute;left:0;top:0;display:block}
+.me-wrap{position:absolute;left:0;top:0}
+.me-wrap img,.me-wrap canvas{position:absolute;left:0;top:0;width:100%;height:100%;display:block;max-width:none}
 .me-wrap canvas{opacity:.45}
 .me-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px 8px calc(8px + env(safe-area-inset-bottom));background:#151920}
 .me-bar button{min-height:44px;min-width:44px;font-size:16px}
@@ -282,7 +282,7 @@ if(typeof document==='undefined'||window.gwMEditor)return;
 var ed,stage,wrap,img,cv,cx,card=null,tool='paint',undo=[],pts={},drawing=false,last=null,
  v={s:1,tx:0,ty:0},pinch=null,W=0,H=0;
 function q(s){return ed.querySelector(s);}
-function apply(){wrap.style.transform='translate('+v.tx+'px,'+v.ty+'px) scale('+v.s+')';}
+function apply(){var s=wrap.style;s.left=v.tx+'px';s.top=v.ty+'px';s.width=(W*v.s)+'px';s.height=(H*v.s)+'px';}
 function fit(){var r=stage.getBoundingClientRect(),s=Math.min(r.width/W,r.height/H);
  v.s=s;v.tx=(r.width-W*s)/2;v.ty=(r.height-H*s)/2;apply();}
 function ipt(e){var r=stage.getBoundingClientRect();return {x:(e.clientX-r.left-v.tx)/v.s,y:(e.clientY-r.top-v.ty)/v.s};}
@@ -306,11 +306,11 @@ function open(c){
  if(!src||src.hidden||!src.getAttribute('src')){window.alert('Choose a photo first.');return;}
  card=c;ed.hidden=false;document.body.style.overflow='hidden';
  img.onload=function(){W=img.naturalWidth;H=img.naturalHeight;
-  img.style.width=W+'px';img.style.height=H+'px';cv.width=W;cv.height=H;
-  cv.style.width=W+'px';cv.style.height=H+'px';wrap.style.width=W+'px';wrap.style.height=H+'px';
+  cv.width=W;cv.height=H;
   cx=cv.getContext('2d');cx.clearRect(0,0,W,H);undo=[];fit();
   var ta=c.querySelector('textarea[data-maskdata]'),mp=c.querySelector('img.m-mprev');
   if(ta&&ta.value)loadMask(ta.value);else if(mp&&!mp.hidden&&mp.getAttribute('src'))loadMask(mp.getAttribute('src'));};
+ img.onerror=function(){window.alert('This photo could not be opened here.');close();};
  img.src=src.getAttribute('src');}
 function close(){ed.hidden=true;document.body.style.overflow='';card=null;pts={};drawing=false;pinch=null;}
 function done(){
