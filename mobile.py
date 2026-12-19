@@ -40,9 +40,9 @@ main.m-main{padding:12px 12px 80px;overflow:visible;height:auto;max-width:720px;
 .m-btn{min-height:44px;padding:0 16px;font-size:16px}
 .m-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .m-chips{display:flex;gap:6px;flex-wrap:wrap}
-.m-chips label{display:inline-flex;align-items:center;min-height:40px;padding:0 12px;border:1px solid var(--line-2,#2a313b);
+.m-chips label{position:relative;display:inline-flex;align-items:center;min-height:40px;padding:0 12px;border:1px solid var(--line-2,#2a313b);
  border-radius:20px;cursor:pointer;font-size:14px}
-.m-chips input{position:absolute;opacity:0;pointer-events:none}
+.m-chips input{position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none}
 .m-chips input:checked+span{color:#fff}
 .m-chips label:has(input:checked){background:var(--btn,#2563eb);border-color:var(--btn,#2563eb)}
 .m-card{border:1px solid var(--line-2,#2a313b);border-radius:10px;padding:10px;margin:10px 0;background:var(--bg-2,#151920)}
@@ -51,6 +51,7 @@ main.m-main{padding:12px 12px 80px;overflow:visible;height:auto;max-width:720px;
 .m-prev img{display:block;width:100%;border-radius:6px}
 .m-prev img.m-mprev{position:absolute;left:0;top:0;height:100%;opacity:.45;mix-blend-mode:screen;pointer-events:none}
 .m-card .m-row>*{flex:1 1 auto}
+.m-card .m-row>.m-x{flex:0 0 56px}
 .m-file{position:relative;overflow:hidden}
 .m-file input{position:absolute;inset:0;opacity:0}
 .m-gen{position:fixed;left:0;right:0;bottom:0;padding:10px 12px;background:var(--bg,#0f1115);
@@ -97,6 +98,7 @@ def fields(cand: dict) -> dict:
         params = {x["name"]: x for x in pf}
         defaults = {x["name"]: x.get("default") for x in pf}
         slots = [i["name"] for i in images]
+        labels = {i["name"]: i.get("label") or i["name"] for i in images}
         seed = "seed" if "seed" in params else None
     else:
         mapping = cand.get("mapping") or {}
@@ -106,6 +108,7 @@ def fields(cand: dict) -> dict:
                   and not adapters.is_file_param(p, mapping.get(p))}
         defaults = admin._alias_defaults(cand)
         slots = [p for p in mapping if p in imgs]
+        labels = {p: ((mapping[p] or {}).get("label") or "").strip() or p for p in slots}
         seed = next((p for p in params if admin._drawn_param(p, mapping.get(p))
                      and (p == "seed" or (mapping[p] or {}).get("label", "").strip().lower() == "seed")), None)
     pick = lambda names: next((n for n in names if n in params), None)
@@ -122,7 +125,8 @@ def fields(cand: dict) -> dict:
                     "default": "" if d is None else str(d)}
     return {"prompt": pick(_PROMPTS), "negative": pick(("negative_prompt",)), "seed": seed,
             "magic": pick(_MAGIC), "size": size,
-            "slots": [s for s in slots if s not in pairs], "pairs": pairs}
+            "slots": [s for s in slots if s not in pairs], "pairs": pairs,
+            "labels": {s: labels.get(s, s) for s in slots}}
 
 
 def visible_params(cand: Optional[dict]) -> list:
@@ -217,6 +221,9 @@ document.addEventListener('click',function(e){
   var ta=c.querySelector('textarea[data-maskdata]');if(ta)ta.value='';
   var mc=c.querySelector('input[data-mclear]');if(mc)mc.disabled=false;
   var e2=document.createEvent('Event');e2.initEvent('m-image',true,true);c.dispatchEvent(e2);return;}
+ var add=t.closest('[data-addref]');
+ if(add){var nx=add.form.querySelector('.m-card[hidden]');if(nx)nx.hidden=false;
+  if(!add.form.querySelector('.m-card[hidden]'))add.hidden=true;return;}
  var fmt=t.closest('input[data-fmt]');
  if(fmt){var f=fmt.form,w=f.querySelector('input[data-fw]'),h=f.querySelector('input[data-fh]');
   var v=fmt.value;if(!w||!h)return;
@@ -365,7 +372,8 @@ def _kept_url(stash: dict, key: str) -> str:
     return ""
 
 
-def _card(slot: str, label: str, url: str, mask_slot: str = "", murl: str = "") -> str:
+def _card(slot: str, label: str, url: str, mask_slot: str = "", murl: str = "",
+          folded: bool = False) -> str:
     """One image slot: preview of exactly what is sent (the kept picture, or the new
     photo), Choose photo (shrunk in the browser), Remove; a mask source also gets
     Paint mask + the hidden mask fields the editor writes (same names as the desktop)."""
@@ -381,13 +389,14 @@ def _card(slot: str, label: str, url: str, mask_slot: str = "", murl: str = "") 
         mfields = (f'<textarea name="maskdata__{_esc(mask_slot)}" data-maskdata hidden></textarea>'
                    f'<input type="hidden" name="clear__{_esc(mask_slot)}" value="on" data-mclear disabled>')
     return (f'<div class="m-card" data-slot="{_esc(slot)}"'
-            f'{f" data-mask-slot={chr(34)}{_esc(mask_slot)}{chr(34)}" if mask_slot else ""}>'
+            f'{f" data-mask-slot={chr(34)}{_esc(mask_slot)}{chr(34)}" if mask_slot else ""}'
+            f'{" hidden" if folded else ""}>'
             f'<div class="m-card-h"><b>{_esc(label)}</b><span class="m-st muted">{st}</span></div>'
             f'<div class="m-prev">{prev}{mprev}</div>'
             f'<div class="m-row" style="margin-top:8px">'
             f'<label class="btn secondary m-btn m-file">📷 Choose photo'
             f'<input type="file" name="img__{_esc(slot)}" accept="image/*" data-shrink></label>'
-            f'{mbtn}<button type="button" class="btn secondary m-btn" data-remove>✕</button></div>'
+            f'{mbtn}<button type="button" class="btn secondary m-btn m-x" data-remove aria-label="Remove">✕</button></div>'
             f'<input type="hidden" name="clear__{_esc(slot)}" value="on" data-clear disabled>'
             f'{mfields}</div>')
 
@@ -475,10 +484,23 @@ def create_body(qp, user: str, status_msg: str = "") -> tuple:
          f'{" checked" if edit else ""} onchange="gwMSwitch(this.form.elements.model)"> '
          f'only models that edit with a mask</label>'
          + (f"<div class='muted' style='font-size:13px'>{price}</div>" if price else ""))
+    # The photo(s) to edit, every filled slot and ONE empty reference slot show; the
+    # other empty ones fold away behind "+ Add reference image" (nine empty cards
+    # buried the prompt on a phone).
+    empty_shown = False
+    folded_any = False
     for slot in f["slots"]:
         ms = src_of_mask.get(slot, "")
-        h += _card(slot, slot.replace("_", " "), _kept_url(stash, srcmap.get(slot, "")),
-                   ms, _kept_url(stash, srcmap.get(ms, "")) if ms else "")
+        url = _kept_url(stash, srcmap.get(slot, ""))
+        fold = not ms and not url and empty_shown
+        if not ms and not url:
+            empty_shown = True
+        folded_any = folded_any or fold
+        h += _card(slot, f["labels"].get(slot, slot), url,
+                   ms, _kept_url(stash, srcmap.get(ms, "")) if ms else "", folded=fold)
+    if folded_any:
+        h += ('<button type="button" class="btn secondary m-btn" data-addref '
+              'style="width:100%">+ Add reference image</button>')
     if f["prompt"]:
         h += (f'<label class="m-l">Prompt</label>'
               f'<textarea name="p__{_esc(f["prompt"])}">{_esc(vals.get(f["prompt"], ""))}</textarea>')

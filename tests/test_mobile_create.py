@@ -69,6 +69,35 @@ class Create(_Fixture):
         running = jobs.create("img2img", "Inp", "gpu")
         self.assertIn('data-live="2"', self.page(f"model=Inp&job={running}"))
 
+    def test_empty_reference_slots_fold_away(self):
+        """Nine empty reference cards buried the prompt on a phone (Qwen2.1-UC Inpaint):
+        only the photo, filled slots and ONE empty reference card show; the rest
+        open one by one with "+ Add reference image". Cards carry the mapping label."""
+        cand = {**COMFY, "backend": "gpu", "task": "img2img"}
+        wf = dict(cand["workflow_json"]); mp = dict(cand["mapping"])
+        for i in range(3, 7):
+            wf[f"r{i}"] = {"class_type": "LoadImage", "inputs": {"image": "x.png"}}
+            mp[f"image_{i}"] = {"node": f"r{i}", "field": "image", "label": f"reference image {i}"}
+        mp["image_2"] = {**mp["image_2"], "label": "reference image 2"}
+        store.upsert("Many", [{**cand, "workflow_json": wf, "mapping": mp}])
+        t = self.page("model=Many")
+        shown = re.findall(r'<div class="m-card" data-slot="([^"]+)"(?![^>]*hidden)', t)
+        folded = re.findall(r'<div class="m-card" data-slot="([^"]+)"[^>]*hidden', t)
+        self.assertEqual(shown, ["image", "image_2"])
+        self.assertEqual(folded, ["image_3", "image_4", "image_5", "image_6"])
+        self.assertIn("data-addref", t)
+        self.assertIn("reference image 2", t)
+        admin._pg_images["default"] = {"image_4": ("ref.png", PNG)}
+        t = self.page("model=Many")
+        shown = re.findall(r'<div class="m-card" data-slot="([^"]+)"(?![^>]*hidden)', t)
+        self.assertEqual(shown, ["image", "image_2", "image_4"])
+
+    def test_chip_inputs_cannot_widen_the_page(self):
+        """The hidden radio of a format chip inherited the console's input{width:100%}
+        and stretched a 390 px phone page to 725 px (measured in Chromium)."""
+        self.assertRegex(mobile.CSS, r"\.m-chips input\{[^}]*width:1px")
+        self.assertRegex(mobile.CSS, r"\.m-chips label\{[^}]*position:relative")
+
     def test_scripts_are_es5(self):
         for js in (mobile.SHRINK_JS,):
             self.assertIsNone(re.search(r"=>|\blet |\bconst |`", js))
