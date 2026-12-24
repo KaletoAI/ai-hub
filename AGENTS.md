@@ -75,7 +75,7 @@ by path) need the same exclude — `tests/test_deploy_excludes.py` pins that.
 
 ## Architecture map
 
-Thirty-seven Python files at the top level (`ls *.py` is the count of record), tests in
+Thirty-eight Python files at the top level (`ls *.py` is the count of record), tests in
 `tests/`, scripts that run on OTHER boxes in `ops/` (`ops/runpod/` is the RunPod worker's Docker build context). `main.py` owns all app state as
 module globals; **no other module imports `main`** — they get what they need through
 injected callables (`AdapterContext`, `admin.bind(...)`, hostctl `Deps`) and stay
@@ -91,6 +91,7 @@ hot-reload-safe. Modules marked *pure* do no I/O and import neither `main` nor
 | `cloudtask.py` | *Pure* leaf for both: `TaskState`, the `opt__<key>` option-form reader/writer. |
 | `s3vol.py` | S3 SigV4 client for RunPod volumes. |
 | `rpvolume.py` | RunPod network volume: REST + `VolumeController` model sync. |
+| `wyoming.py` | Wyoming listener for Home Assistant voice (frames, STT/TTS events); gets transcribe/synthesize as callables from `main.py`. |
 | `scheduler.py` | *Pure* ordering: fastest free unpaid backend, freed-backend type affinity, overdue guard, exec-fault quarantine, VRAM-free decisions, host flag table. |
 | `reasoning.py` | *Pure* `reasoning: off\|on\|auto` → per-(model, backend) mechanism. |
 | `responses_bridge.py`, `anthropic_bridge.py`, `openai_image_bridge.py` | *Pure* protocol translation (Responses↔Chat, Messages↔Chat, OpenAI image shims). |

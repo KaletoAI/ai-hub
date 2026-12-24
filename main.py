@@ -54,6 +54,7 @@ import rpvolume
 import services
 import sshrun
 import thunder
+import wyoming
 from adapters import (AdapterContext, ComfyExecutorStuck, NormalizedRequest, image_params,
                       is_image_field, lora_counterpart, lora_groups, make_adapter)
 from openai_image_bridge import (EDIT_KNOWN, OAI_IMG_KEYS, coerce_scalar, gen_done_or_502,
@@ -1542,6 +1543,7 @@ async def lifespan(app: FastAPI):
     probe_task = asyncio.create_task(fast_probe_loop())
     watch_task = asyncio.create_task(watch_config_loop())
     lora_task = asyncio.create_task(lora_meta_loop())
+    wyoming_server = await _wyoming_start()
 
     # Stats: record calls + prune, but NO separate server — the dashboard lives in
     # /ui → Statistic now (so no extra port/bind).
@@ -1569,6 +1571,8 @@ async def lifespan(app: FastAPI):
     )
 
     yield
+    if wyoming_server is not None:
+        wyoming_server.close()
     health_task.cancel()
     probe_task.cancel()
     watch_task.cancel()
@@ -1580,6 +1584,61 @@ async def lifespan(app: FastAPI):
         prune_task.cancel()
     await _hosts_shutdown()            # tunnels + provider clients; the instances run on
     await http_client.aclose()         # drain the shared connection pool last
+
+
+# ── Wyoming (Home Assistant voice) ────────────────────────────────────────────
+
+async def _wyoming_transcribe(model: str, wav: bytes, language: str) -> str:
+    """STT has no public hub route; post the recording to a backend serving `model`."""
+    ready, busy = resolve_routes(model, "/v1/audio/transcriptions")
+    error = f"no backend serves {model}"
+    for backend, real in ready + busy:
+        try:
+            r = await http_client.post(
+                f"{backend['url']}/v1/audio/transcriptions",
+                headers=backend_auth_headers(backend),
+                data={"model": real, "language": language},
+                files={"file": ("speech.wav", wav, "audio/wav")}, timeout=120.0)
+        except httpx.TransportError as ex:
+            error = f"{backend['name']}: {type(ex).__name__}: {ex}"
+            continue
+        if r.status_code != 200:
+            raise RuntimeError(f"{backend['name']} HTTP {r.status_code}: {r.text[:150]}")
+        return str(r.json().get("text") or "").strip()
+    raise RuntimeError(error)
+
+
+async def _wyoming_synthesize(model: str, text: str) -> bytes:
+    """TTS through the hub's own endpoint, so routing, parking and stats apply."""
+    headers = {"authorization": f"Bearer {api_key}"} if api_key else {}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://hub", timeout=180.0) as client:
+        r = await client.post("/v1/audio/speech", headers=headers,
+                              json={"model": model, "input": text})
+    if r.status_code != 200:
+        raise RuntimeError(f"speech HTTP {r.status_code}: {r.text[:150]}")
+    return r.content
+
+
+async def _wyoming_start() -> Optional[asyncio.AbstractServer]:
+    """The listener configured under `wyoming:` (read at startup only). It has no
+    authentication and speaks with the master key: LAN only. A bad section or a taken
+    port is logged and must not keep the hub down."""
+    cfg = config.get("wyoming")
+    if not cfg:
+        return None
+    try:
+        stt, tts = cfg["stt_model"], cfg["tts_model"]
+        port = int(cfg.get("port", 10300))
+        server = await wyoming.start(cfg.get("host", "0.0.0.0"), port, wyoming.Service(
+            transcribe=lambda wav, lang: _wyoming_transcribe(stt, wav, lang),
+            synthesize=lambda text: _wyoming_synthesize(tts, text),
+            stt_model=stt, tts_model=tts, languages=list(cfg.get("languages") or ["de"])))
+    except Exception as ex:
+        logger.error(f"wyoming: not started: {type(ex).__name__}: {ex}")
+        return None
+    logger.info(f"wyoming: listening on {port} (stt={stt}, tts={tts})")
+    return server
 
 
 # ── App ───────────────────────────────────────────────────────────────────────

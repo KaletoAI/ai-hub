@@ -37,6 +37,15 @@ model_prefix: true
 # `max_concurrent` (see below). Busy backends are flagged on the routing tab.
 # max_concurrent: 1
 
+# Wyoming listener for Home Assistant's voice pipeline (integration "Wyoming Protocol",
+# host = the hub, port below). Translation only: STT and TTS run on the backends that
+# serve these models. NO authentication, the port is for a trusted LAN. Restart to apply.
+# wyoming:
+#   port: 10300
+#   stt_model: whisper-large-v3-turbo-f16
+#   tts_model: qwen3-tts-1.7b-base-q8-0
+#   languages: [de]
+
 # Call parking (default): when EVERY backend that maps an alias is busy, the call
 # is held in a FIFO queue until one frees, instead of returning 503. No client
 # field is needed — a standard request just waits, then gets a 200 (or a 503 +

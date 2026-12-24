@@ -3076,6 +3076,15 @@ stats:
 | `POST` | `/v1/messages` | [Claude Code frontdoor](#claude-code--anthropic-messages); verbatim on `anthropic` backends, translated on chat backends; streaming; parking; gateway auth via `x-api-key`, `Authorization: Bearer`, or separate `x-ai-hub-key: Bearer` |
 | `POST` | `/v1/messages/count_tokens` | native upstream count, estimated for chat backends; same gateway authentication |
 
+### Wyoming (Home Assistant voice)
+
+With a `wyoming:` section in `config.yaml` (see `config.example.yaml`) the hub also
+listens for the Wyoming protocol, so Home Assistant's "Wyoming Protocol" integration
+gets speech-to-text and text-to-speech from it. The hub only translates: `stt_model` is
+posted to a backend's `/v1/audio/transcriptions`, `tts_model` goes through
+`/v1/audio/speech`. The protocol has **no authentication** and the listener speaks with
+the master key, so keep the port inside a trusted LAN. Read at startup.
+
 ### Voice cloning & the reference library
 
 **ComfyUI speech:** configure a generation alias with `task: tts` or `text2audio`,
