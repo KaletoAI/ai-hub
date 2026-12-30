@@ -5,6 +5,7 @@ import copy
 import fnmatch
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import logging
@@ -13,6 +14,7 @@ import re
 import shlex
 import threading
 import time
+import wave
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -1620,6 +1622,44 @@ async def _wyoming_synthesize(model: str, text: str) -> bytes:
     return r.content
 
 
+async def _wyoming_stream(model: str, text: str):
+    """(format, pcm) pieces of one sentence as the backend makes them. The hub's own speech
+    route buffers, so this posts to the backend; one that does not stream PCM (ComfyUI, or
+    another answer type) is read whole."""
+    ready, busy = resolve_routes(model, "/v1/audio/speech")
+    routes = [(b, real) for b, real in ready + busy if b.get("type") == "openai"]
+    for backend, real in routes:
+        body = {"model": real, "input": text, "response_format": "pcm", "stream": True}
+        voice = (alias_voice.get(model) or {}).get("voice")
+        if voice:
+            body["voice"] = voice
+        try:
+            async with http_client.stream("POST", f"{backend['url']}/v1/audio/speech",
+                                          headers=backend_auth_headers(backend),
+                                          json=body, timeout=180.0) as r:
+                if r.status_code != 200:
+                    detail = (await r.aread())[:150].decode(errors="replace")
+                    raise RuntimeError(f"{backend['name']} HTTP {r.status_code}: {detail}")
+                kind = r.headers.get("content-type", "")
+                rate = re.search(r"rate=(\d+)", kind)
+                if not (kind.startswith("audio/pcm") and rate):
+                    break
+                fmt = {"rate": int(rate.group(1)), "width": 2, "channels": 1}
+                odd = b""                               # a network piece may split a sample
+                async for piece in r.aiter_bytes():
+                    piece = odd + piece
+                    cut = len(piece) - len(piece) % 2
+                    odd = piece[cut:]
+                    if cut:
+                        yield fmt, piece[:cut]
+                return
+        except httpx.ConnectError:
+            continue
+    with wave.open(io.BytesIO(await _wyoming_synthesize(model, text))) as w:
+        yield ({"rate": w.getframerate(), "width": w.getsampwidth(), "channels": w.getnchannels()},
+               w.readframes(w.getnframes()))
+
+
 async def _wyoming_start() -> Optional[asyncio.AbstractServer]:
     """The listener configured under `wyoming:` (read at startup only). It has no
     authentication and speaks with the master key: LAN only. A bad section or a taken
@@ -1633,6 +1673,7 @@ async def _wyoming_start() -> Optional[asyncio.AbstractServer]:
         server = await wyoming.start(cfg.get("host", "0.0.0.0"), port, wyoming.Service(
             transcribe=lambda wav, lang: _wyoming_transcribe(stt, wav, lang),
             synthesize=lambda text: _wyoming_synthesize(tts, text),
+            stream=(lambda text: _wyoming_stream(tts, text)) if cfg.get("tts_streaming") else None,
             stt_model=stt, tts_model=tts, languages=list(cfg.get("languages") or ["de"])))
     except Exception as ex:
         logger.error(f"wyoming: not started: {type(ex).__name__}: {ex}")

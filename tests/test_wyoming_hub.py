@@ -3,10 +3,12 @@ in Home Assistant only as a satellite that stays silent.
 
 Run: venv/bin/python -m unittest tests.test_wyoming_hub -v
 """
+import io
 import os
 import sys
 import tempfile
 import unittest
+import wave
 
 import httpx
 from fastapi import Request
@@ -71,6 +73,48 @@ class WyomingHubTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await main._wyoming_synthesize("tts-m", "Hallo"), b"RIFFwav")
         self.assertEqual(seen, [("/v1/audio/speech", {"model": "tts-m", "input": "Hallo"},
                                  "Bearer master")])
+
+
+    async def _stream(self, handler, routes=None):
+        _patch(self, "http_client", httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        _patch(self, "resolve_routes", lambda alias, path: (routes or [(B, "tts-real")], []))
+        return [x async for x in main._wyoming_stream("tts-m", "Hallo")]
+
+    async def test_streamed_tts_keeps_samples_whole(self):
+        seen = []
+
+        async def body():
+            for piece in (b"\x01", b"\x00\x02\x00\x03", b"\x00"):
+                yield piece
+
+        def handler(req):
+            seen.append(req.content)
+            return httpx.Response(200, content=body(), headers={
+                "content-type": "audio/pcm;rate=44100;encoding=signed-int;bits=16"})
+
+        got = await self._stream(handler)
+        self.assertEqual(b"".join(p for _, p in got), b"\x01\x00\x02\x00\x03\x00")
+        self.assertTrue(all(len(p) % 2 == 0 and f["rate"] == 44100 for f, p in got))
+        self.assertIn(b"tts-real", seen[0])
+
+    async def test_streamed_tts_backend_error_is_raised(self):
+        with self.assertRaisesRegex(RuntimeError, "HTTP 500: boom"):
+            await self._stream(lambda req: httpx.Response(500, text="boom"))
+
+    async def test_backend_without_streaming_is_read_whole(self):
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(24000)
+            w.writeframes(b"\x05\x00" * 4)
+
+        async def buffered(model, text):
+            return buf.getvalue()
+
+        _patch(self, "_wyoming_synthesize", buffered)
+        got = await self._stream(None, [({**B, "type": "comfyui"}, "x")])
+        self.assertEqual(got, [({"rate": 24000, "width": 2, "channels": 1}, b"\x05\x00" * 4)])
 
 
 if __name__ == "__main__":

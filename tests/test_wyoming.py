@@ -119,5 +119,100 @@ class WyomingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.heard, [])
 
 
+class SentenceTest(unittest.TestCase):
+    def test_splits_only_at_real_sentence_ends(self):
+        done, rest = wyoming.split_sentences("Licht ist aus. Am 3. Januar, z. B. um 8 Uhr, regnet es. Und")
+        self.assertEqual(done, ["Licht ist aus.", "Am 3. Januar, z. B. um 8 Uhr, regnet es."])
+        self.assertEqual(rest, "Und")
+
+    def test_a_decimal_or_unfinished_end_waits(self):
+        self.assertEqual(wyoming.split_sentences("Es sind 21.5"), ([], "Es sind 21.5"))
+        self.assertEqual(wyoming.split_sentences("Fertig."), ([], "Fertig."))
+
+    def test_units_and_markup_become_words(self):
+        for raw, said in (("**21,5 °C** bei 48 %", "21,5 Grad bei 48 %"),
+                          ("-3°C und 12 km/h", "-3 Grad und 12 Kilometer pro Stunde"),
+                          ("350 W, 2,4 kWh 💡", "350 Watt, 2,4 Kilowattstunden"),
+                          ("z. B. ca. 5 Grad", "zum Beispiel circa 5 Grad"),
+                          ("5 Wochen, 3 Minuten", "5 Wochen, 3 Minuten")):
+            self.assertEqual(wyoming.speakable(raw), said)
+
+
+class StreamingTest(unittest.IsolatedAsyncioTestCase):
+    FMT = {"rate": 44100, "width": 2, "channels": 1}
+
+    async def asyncSetUp(self):
+        self.said, self.closed = [], []
+        self.gate = asyncio.Event()
+
+        async def stream(text):
+            self.said.append(text)
+            try:
+                if "kaputt" in text:
+                    raise RuntimeError("backend down")
+                yield self.FMT, b"\x01\x00" * 10
+                if "warten" in text:
+                    await self.gate.wait()
+                yield self.FMT, b"\x02\x00" * 10
+            finally:
+                self.closed.append(text)
+
+        async def synthesize(text):
+            raise AssertionError("buffered path used")
+
+        self.server = await wyoming.start("127.0.0.1", 0, wyoming.Service(
+            transcribe=None, synthesize=synthesize, stream=stream,
+            stt_model="s", tts_model="t", languages=["de"]))
+        self.reader, self.writer = await asyncio.open_connection(
+            "127.0.0.1", self.server.sockets[0].getsockname()[1])
+
+    async def asyncTearDown(self):
+        self.writer.close()
+        self.server.close()
+
+    async def send(self, type_, text=None):
+        await wyoming.write_event(self.writer, type_, {"text": text} if text else None)
+
+    async def recv(self):
+        return await asyncio.wait_for(wyoming.read_event(self.reader), 5)
+
+    async def test_first_sentence_plays_before_the_text_is_complete(self):
+        await self.send("synthesize-start")
+        await self.send("synthesize-chunk", "Licht ist ")
+        await self.send("synthesize-chunk", "aus. Noch et")
+        types = [(await self.recv())[0] for _ in range(3)]
+        self.assertEqual(types, ["audio-start", "audio-chunk", "audio-chunk"])
+        await self.send("synthesize-chunk", "was?")
+        await self.send("synthesize", "Licht ist aus. Noch etwas?")
+        await self.send("synthesize-stop")
+        types = [(await self.recv())[0] for _ in range(4)]
+        self.assertEqual(types, ["audio-chunk", "audio-chunk", "audio-stop", "synthesize-stopped"])
+        self.assertEqual(self.said, ["Licht ist aus.", "Noch etwas?"])
+
+    async def test_streaming_is_announced(self):
+        await self.send("describe")
+        self.assertIs((await self.recv())[1]["tts"][0]["supports_synthesize_streaming"], True)
+
+    async def test_failure_is_reported_and_the_stream_ends(self):
+        with self.assertLogs("wyoming", "WARNING"):
+            await self.send("synthesize-start")
+            await self.send("synthesize-chunk", "kaputt")
+            await self.send("synthesize-stop")
+            self.assertEqual((await self.recv())[0], "error")
+            self.assertEqual((await self.recv())[0], "synthesize-stopped")
+
+    async def test_hangup_stops_the_backend(self):
+        await self.send("synthesize-start")
+        await self.send("synthesize-chunk", "bitte warten")
+        await self.send("synthesize-stop")
+        await self.recv()
+        self.writer.close()
+        for _ in range(50):
+            if self.closed:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(self.closed, ["bitte warten"])
+
+
 if __name__ == "__main__":
     unittest.main()

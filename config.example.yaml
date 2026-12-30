@@ -45,6 +45,8 @@ model_prefix: true
 #   stt_model: whisper-large-v3-turbo-f16
 #   tts_model: qwen3-tts-1.7b-base-q8-0
 #   languages: [de]
+#   tts_streaming: true       # speak sentence by sentence while the answer is still written;
+#                             # after switching, reload the Wyoming integration in HA
 
 # Call parking (default): when EVERY backend that maps an alias is busy, the call
 # is held in a FIFO queue until one frees, instead of returning 503. No client
